@@ -1,0 +1,18 @@
+# dependencies
+node_modules/
+.npm-cache/
+
+# local project data
+data/
+
+# build artifacts
+dist/
+standalone/app.js
+standalone/paper-fold.html
+
+# OS / editor
+.DS_Store
+
+# logs / local env
+*.log
+.env*

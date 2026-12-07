@@ -1,0 +1,34 @@
+{
+  "name": "foldemore",
+  "version": "0.15.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build-standalone.mjs",
+    "build:standalone": "node build-standalone.mjs",
+    "build:singlefile": "node build-singlefile.mjs",
+    "start": "node server.mjs",
+    "test": "node --test test/core/*.test.js",
+    "test:backend": "node tools/backend-verify.mjs",
+    "licenses": "node scripts/generate-third-party-licenses.mjs"
+  },
+  "devDependencies": {
+    "earcut": "3.0.2",
+    "esbuild": "0.25.10",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "three": "0.180.0"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://gitee.com/kacord/foldemore.git"
+  },
+  "homepage": "https://www.foldemore.com",
+  "bugs": {
+    "url": "https://gitee.com/kacord/foldemore/issues"
+  }
+}

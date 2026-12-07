@@ -1,0 +1,48 @@
+# Gitee foldemore is the canonical repository: issues, PRs, releases and the
+# default branch are authoritative there.
+# GitHub foldemore is a read-only mirror used for CI and international access.
+# This workflow only runs tests and builds; it does not push or create releases.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build standalone
+        run: npm run build:standalone
+
+      - name: Generate third-party licenses
+        run: npm run licenses
+
+      - name: Standalone smoke test
+        run: node tools/standalone-smoke.mjs
+
+      - name: Integration tests
+        run: node tools/integration.mjs
+
+      - name: Backend verification
+        run: node tools/backend-verify.mjs

@@ -1,0 +1,55 @@
+/*
+ * 独立运行时的主题 token 层（whyme 纸感浅色）。
+ * App 的样式只使用 --dsw-alias-* 变量；standalone/theme.css 提供这些变量。
+ * 面板内部也会在 .pfd-app 作用域再次覆盖同一套，保证 standalone 与
+ * 单页离线版观感一致。
+ */
+:root {
+  color-scheme: light;
+
+  --dsw-alias-bg-base: #E7E5E1;
+  --dsw-alias-bg-layer-1: #F4F0E7;
+  --dsw-alias-bg-layer-2: #FDFBF7;
+  --dsw-alias-bg-overlay: #EDE8DD;
+  --dsw-alias-border-l1: #CFC8BC;
+  --dsw-alias-border-l2: #1B254B;
+  --dsw-alias-brand-primary: #1B254B;
+  --dsw-alias-label-primary: #1B254B;
+  --dsw-alias-label-secondary: #676D89;
+  --dsw-alias-state-error-primary: #D8516B;
+  --dsw-alias-state-idle-primary: #9A9FAA;
+  --dsw-alias-state-success-primary: #6B9E4F;
+  --dsw-alias-state-warn-primary: #C58A2A;
+  --dsw-specific-sidebar-fill: #F4F0E7;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  overflow: hidden;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+#root {
+  height: 100%;
+  min-height: 0;
+}
+
+.boot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+}
