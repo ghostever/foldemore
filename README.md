@@ -239,7 +239,13 @@ data/
 
 <https://www.foldemore.com/support>
 
-赞助不会影响 issue 和 PR 的处理顺序。
+也可以直接扫码：
+
+| 微信支付 | 支付宝 |
+|---|---|
+| <img src="assets/support/wechat-pay.jpg" width="260" alt="微信支付收款码"> | <img src="assets/support/alipay.jpg" width="260" alt="支付宝收款码"> |
+
+收款方显示为 <code>cloudy(**云)</code>。赞助完全自愿，不会影响功能，也不会影响 issue 和 PR 的处理顺序；不提供发票、退款或回报承诺。
 
 ## 已知限制
 
