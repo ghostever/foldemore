@@ -29,7 +29,7 @@ const SECTION_PREF_KEY = 'paper-fold-designer:ui:local:sections';
 function expandAll(contexts) {
   const map = {};
   for (const context of contexts) {
-    map[context] = { parts: false, draw: false, material: false, reference: false, align: false, snapshots: false };
+    map[context] = { parts: false, draw: false, material: false, reference: false, snapshots: false };
   }
   globalThis.sessionStorage.setItem(SECTION_PREF_KEY, JSON.stringify(map));
 }
@@ -98,12 +98,17 @@ check('3D 动画：没有材质区块；有快照', () => {
   return true;
 });
 
-check('3D 装配：对齐区块默认不出现，进入后才出现', () => {
+check('3D 装配：对齐入口在零件区块内，没有独立对齐区块', () => {
   const state = createState();
   state.view = '3d';
   state.workspace = 'free';
+  expandAll(['free:3d']);
   const html = render(state);
-  if (html.includes('pfd-align-panel')) throw new Error('对齐区块不应默认出现');
+  if (html.includes('data-section="align"')) throw new Error('仍有独立的对齐区块');
+  if (html.includes('pfd-align-panel')) throw new Error('旧对齐面板类名仍在渲染');
+  const partsAt = html.indexOf('data-section="parts"');
+  if (partsAt < 0) throw new Error('缺少零件区块');
+  if (!html.slice(partsAt).includes('对齐')) throw new Error('零件区块里没有对齐入口');
   return true;
 });
 
@@ -141,20 +146,77 @@ check('右栏可拖宽：存在 separator 手柄', () => {
   return true;
 });
 
-check('零件卡片提升为同级区块（不再有「概要」二级标题）', () => {
+check('零件卡片提升为同级区块，操作并入零件区块', () => {
   const setup = createStore({ initialState: createState() });
   setup.actions.setView('2d');
   setup.actions.setMode('draw');
   for (const p of [[0, 0], [40, 0], [40, 40]]) setup.actions.addDrawPoint(p);
   setup.actions.finishContour();
   setup.actions.commitDrawParts();
+  // 生成后不再自动选中新零件（绘图可连续），这里手动选中以验证卡片提升
+  setup.actions.selectPart(setup.get().partOrder[0]);
   expandAll(['drawing:2d']);
   const html = render(setup.get());
-  for (const text of ['data-section="parts"', 'data-section="parts-card-装配关系"', 'data-section="parts-card-操作"']) {
+  for (const text of ['data-section="parts"', 'data-section="parts-card-装配关系"']) {
     if (!html.includes(text)) throw new Error('缺少 ' + text);
   }
+  if (html.includes('data-section="parts-card-操作"')) throw new Error('「操作」仍是独立区块');
   if (html.includes('data-section="parts-card-概要"')) throw new Error('概要仍是独立区块');
+  if (!html.includes('pfd-stack-divider')) throw new Error('零件区块内缺少属性/操作分隔线');
+  if (!html.includes('pfd-detail')) throw new Error('调试数据未折叠到 details');
   if (!html.includes('pfd-stack-block')) throw new Error('缺少区块正文容器');
+  return true;
+});
+
+check('零件区块合并正文后不会重复渲染（React key 冲突回归）', () => {
+  const setup = createStore({ initialState: createState() });
+  setup.actions.setView('2d');
+  setup.actions.setMode('draw');
+  for (const p of [[0, 0], [40, 0], [40, 40], [0, 40]]) setup.actions.addDrawPoint(p);
+  setup.actions.finishContour();
+  setup.actions.commitDrawParts();
+  setup.actions.selectPart(setup.get().partOrder[0]);
+  expandAll(['drawing:2d']);
+  const html = render(setup.get());
+  const notes = (html.match(/仅正面参与透明/g) || []).length;
+  if (notes !== 1) throw new Error('透明度提示重复渲染 x' + notes);
+  return true;
+});
+
+check('参考图面板：置顶开关（默认置底）', () => {
+  const setup = createStore({ initialState: createState() });
+  setup.actions.setView('2d');
+  setup.actions.importSvgText(
+    '<svg xmlns="http://www.w3.org/2000/svg"><line x1="0" y1="0" x2="100" y2="0"/></svg>',
+    'ref.svg',
+  );
+  expandAll(['drawing:2d']);
+  const html = render(setup.get());
+  if (!html.includes('aria-label="置顶"')) throw new Error('缺少置顶开关');
+  if (!html.includes('pfd-switch-label">置顶')) throw new Error('置顶开关文案应为单字“置顶”');
+  return true;
+});
+
+check('框选自动推断：无按钮，自动实线预览与零件数', () => {
+  const setup = createStore({ initialState: createState() });
+  setup.actions.setView('2d');
+  setup.actions.setMode('draw');
+  setup.actions.importSvgText(
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect x="0" y="0" width="100" height="100"/><rect x="30" y="30" width="40" height="40"/></svg>',
+    'nested.svg',
+  );
+  const ids = Object.keys(setup.get().vertices).filter((id) => setup.get().vertices[id].guide);
+  setup.actions.addGuideVerticesToDraft(ids);
+  if (setup.get().inferredRings.length !== 2) throw new Error('框选后未自动得到内外两个环');
+  if (!Array.isArray(setup.get().inferredEdgeIds) || setup.get().inferredEdgeIds.length < 8) {
+    throw new Error('自动预览未带上参考边高亮');
+  }
+  if (Object.keys(setup.get().parts).length !== 0) throw new Error('预览阶段不应生成零件');
+  expandAll(['drawing:2d']);
+  const html = render(setup.get());
+  if (html.includes('自动推测闭环')) throw new Error('手动推测按钮应已移除');
+  if (!html.includes('已推测出 2 个闭环')) throw new Error('缺少预览状态文案');
+  if (!html.includes('生成零件 (1)')) throw new Error('按钮未显示预计零件数');
   return true;
 });
 

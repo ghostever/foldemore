@@ -162,8 +162,7 @@ test('multiple open holes are paired independently; tiny stubs are still pruned'
   const info = store.actions.guideSelectionInfo();
   assert.equal(info.ok, true);
   assert.equal(info.cycles.length, 4);
-  // 缺口由自动闭合处理、微边被当作悬边剔除；只关心结果（4 个环）不变
-  assert.ok(info.mergedVertexCount + info.autoClosed.length >= 1);
+  // 0.01 的角点缺口在导入整理阶段已被焊接，推理不需要再自动闭合；微边仍按悬边剔除。
   assert.ok(info.ignoredEdgeCount + info.droppedEdgeCount >= 1);
   const result = store.actions.commitGuideSelection();
   assert.equal(result.ok, true);

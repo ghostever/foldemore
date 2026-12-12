@@ -38,8 +38,12 @@ import {
   IDENTITY_REFERENCE_TRANSFORM,
   STORAGE_VERSION,
   DEFAULT_UI_COLORS,
+  isPartVisibleInTree,
+  normalizeCalibrationScale,
 } from '../core/model.js';
 import { parseSvg, splitAndMerge } from '../core/svg.js';
+import { normalizeGuideGraph } from '../core/guide-clean.js';
+import { buildDraftAutoLoops, uniqueRings } from './auto-loops.js';
 import { evenOddRings, closeRing } from '../core/topology.js';
 import { buildDraftInfo, trimCommittedDraft } from './draft.js';
 import { avoidanceAxisOffset, descendants, isAvoidanceActive } from '../core/fold.js';
@@ -442,11 +446,15 @@ function scaleMatrixTranslation(matrix, factor, anchor) {
  * 把整张图纸/模型从任意比例换算到真实比例。
  * 所有坐标以 anchor 为基准点缩放；厚度按同一比例缩放。
  */
-function scaleModel(state, factor, anchor) {
+function scaleModel(state, factor, anchor, options = {}) {
   const a = Array.isArray(anchor) ? anchor : [0, 0];
+  // 「仅图纸」模式跳过参考层：guide 顶点不缩放、referenceTransform 不换算。
+  const skipReference = options.skipReference === true;
   for (const id of Object.keys(state.vertices || {})) {
     const v = state.vertices[id];
-    if (v && isFinitePoint(v.pos)) v.pos = scalePointAround(v.pos, factor, a);
+    if (!v || !isFinitePoint(v.pos)) continue;
+    if (skipReference && v.guide === true) continue;
+    v.pos = scalePointAround(v.pos, factor, a);
   }
   for (const id of Object.keys(state.parts || {})) {
     const part = state.parts[id];
@@ -521,16 +529,18 @@ function scaleModel(state, factor, anchor) {
   if (isFinitePoint(state.drawPreview)) {
     state.drawPreview = scalePointAround(state.drawPreview, factor, a);
   }
-  // 参考图层也一起缩放，保持与模型对齐；referenceScale 仍只作为 UI 元数据。
-  const rt = normalizeReferenceTransform(state.referenceTransform);
-  state.referenceTransform = [
-    rt[0] * factor,
-    rt[1] * factor,
-    rt[2] * factor,
-    rt[3] * factor,
-    a[0] + factor * (rt[4] - a[0]),
-    a[1] + factor * (rt[5] - a[1]),
-  ];
+  // 参考图层也一起缩放，保持与模型对齐；「仅图纸」时跳过。
+  if (!skipReference) {
+    const rt = normalizeReferenceTransform(state.referenceTransform);
+    state.referenceTransform = [
+      rt[0] * factor,
+      rt[1] * factor,
+      rt[2] * factor,
+      rt[3] * factor,
+      a[0] + factor * (rt[4] - a[0]),
+      a[1] + factor * (rt[5] - a[1]),
+    ];
+  }
   // 贴图同样挂在图纸坐标上：校准缩放时同步缩放贴图的 transform / 镜像轴 / 图钉锚点，
   // 否则零件被缩放了、贴图还停在旧位置和旧尺寸上，合成后必然错位。
   const texture = state.texture;
@@ -567,8 +577,40 @@ function scaleModel(state, factor, anchor) {
   state.globalThickness = Math.min(10, Math.max(0.1, t * factor));
   state.unit = 'mm';
   state.calibrated = true;
+  // 记住累计比例：之后重新导入 SVG / PNG 参考层时按它换算，才能和已校准模型对齐。
+  // 老项目的历史比例永远无法反推：即使重新校准也保持「未知」，不让导入误用半截比例。
+  state.calibrationScale = normalizeCalibrationScale(normalizeCalibrationScale(state.calibrationScale) * factor);
 }
 
+
+/**
+ * 只缩放参考图层（参考图编辑状态下用校准工具）：参考线顶点 / PNG 参考图仿射 / UI 比例。
+ * 零件、贴图、时间轴、模型单位都不动，用来把参考图对齐到已校准的模型。
+ */
+function scaleReferenceLayer(state, factor, anchor) {
+  const a = Array.isArray(anchor) ? anchor : [0, 0];
+  for (const id of guideVertexIds(state)) {
+    const v = state.vertices ? state.vertices[id] : null;
+    if (v && isFinitePoint(v.pos)) v.pos = scalePointAround(v.pos, factor, a);
+  }
+  const rt = normalizeReferenceTransform(state.referenceTransform);
+  state.referenceTransform = [
+    rt[0] * factor,
+    rt[1] * factor,
+    rt[2] * factor,
+    rt[3] * factor,
+    a[0] + factor * (rt[4] - a[0]),
+    a[1] + factor * (rt[5] - a[1]),
+  ];
+  state.referenceScale = normalizeReferenceScale(normalizeReferenceScale(state.referenceScale) * factor);
+}
+
+/** 当前是否有可缩放的参考层（SVG 参考线或 PNG 参考图）。 */
+function hasReferenceLayer(state) {
+  if (!state) return false;
+  if (state.referenceImage && typeof state.referenceImage.dataUrl === 'string') return true;
+  return guideVertexIds(state).size > 0;
+}
 
 /** 清理游离几何：删除端点缺失的线段、以及不再被任何线段引用的孤点。 */
 function pruneOrphanGeometry(state) {
@@ -722,6 +764,39 @@ function guideVertexIds(state) {
 }
 
 /** 删除当前参考层（guide 线段/顶点 + PNG 图与变换），保留零件。 */
+/**
+ * 导入参考层时使用的比例：项目校准过就按累计比例换算，让新参考层和已校准模型同单位。
+ * 老项目没存过比例（calibrationScaleUnknown）时只能按 1 导入并提示用户手动对齐。
+ */
+function referenceImportScale(state) {
+  if (!state || state.calibrated !== true) return 1;
+  if (state.calibrationScaleUnknown === true) return 1;
+  return normalizeCalibrationScale(state.calibrationScale);
+}
+
+function referenceImportNote(state, scale) {
+  if (!state || state.calibrated !== true) return '';
+  if (state.calibrationScaleUnknown === true) {
+    return '；项目已校准但历史比例未知，参考层按原始尺寸导入，可用参考图缩放对齐';
+  }
+  return `；参考层已按校准比例 ×${scale.toFixed(4)} 导入`;
+}
+
+function guideCleanSummary(stats) {
+  if (!stats) return '无需整理';
+  const parts = [];
+  if (stats.mergedVertices) parts.push(`合并 ${stats.mergedVertices} 个共线点`);
+  if (stats.weldedVertices) parts.push(`焊接 ${stats.weldedVertices} 个近重合点`);
+  if (stats.splitCuts) parts.push(`拆分 ${stats.splitCuts} 处贴合点`);
+  return parts.length > 0 ? parts.join('、') : '无需整理';
+}
+
+function guideCleanNote(stats) {
+  if (!stats) return '';
+  if (!stats.mergedVertices && !stats.splitCuts) return '';
+  return `；参考线整理：${guideCleanSummary(stats)}`;
+}
+
 function removeGuideLayer(state) {
   const guideSegs = new Set();
   for (const [id, seg] of Object.entries(state.lineSegs || {})) {
@@ -785,7 +860,7 @@ function computeBindCandidates(state) {
   const out = [];
   for (const id of state.partOrder || []) {
     const part = state.parts[id];
-    if (!part || part.visible === false) continue;
+    if (!part || !isPartVisibleInTree(state.parts, id)) continue;
     if (ids.includes(id)) continue;
     // 候选父件不能是任一选中子零件的后代（防止循环）
     if (ids.some((childId) => descendants(state.parts, childId).includes(id))) continue;
@@ -1313,8 +1388,7 @@ function appendPartsFromGroups(state, groups) {
       freeMatrix: null,
     };
     state.partOrder = [...state.partOrder, partId];
-    state.selectedPartIds = [partId];
-    state.selectedPartId = partId;
+    // 生成零件后不自动选中：绘图工具保持激活，方便连续画下一组草图。
     created += 1;
   }
   return created;
@@ -1591,10 +1665,31 @@ function recordHistory(options = {}) {
     ]);
   }
 
+  function computePendingDerived(draft) {
+    const auto = buildDraftAutoLoops(draft);
+    draft.inferredRings = auto.rings;
+    draft.inferredEdgeIds = auto.edgeIds;
+    // 「即将生成」的统一口径：预览环 + 草稿环去重后按 even-odd 分组。
+    // 面板零件数、画面编号、commit 分组都用这一份。
+    const pendingRings = uniqueRings(auto.rings, draft.draftInfo && Array.isArray(draft.draftInfo.rings) ? draft.draftInfo.rings : []);
+    draft.pendingRings = pendingRings;
+    try {
+      draft.pendingPartGroups = evenOddRings(pendingRings);
+    } catch {
+      draft.pendingPartGroups = [];
+    }
+  }
+
   function ensureDraftInfo(draft) {
     const signature = draftSignature(draft);
-    if (draft.draftInfo && draft.draftInfoSig === signature) return;
+    if (draft.draftInfo && draft.draftInfoSig === signature) {
+      if (!Array.isArray(draft.pendingPartGroups)) computePendingDerived(draft);
+      return;
+    }
     draft.draftInfo = buildDraftInfo(draft);
+    // 框选/取边后自动推断：候选只来自当前草稿里的参考边（擦除/删除后自动重算）。
+    // 预览字段是派生状态，不持久化。
+    computePendingDerived(draft);
     draft.draftInfoSig = signature;
   }
 
@@ -1655,10 +1750,34 @@ function recordHistory(options = {}) {
     return s.selectedPartId ? s.parts[s.selectedPartId] || null : null;
   }
 
-  /** 可见零件才允许选择；隐藏零件不可选、不可操作。 */
+  /** 可见零件才允许选择：自身或任一祖先隐藏都不可选、不可操作。 */
   function selectablePart(s, id) {
     const part = s && s.parts ? s.parts[id] : null;
-    return !!part && part.visible !== false;
+    return !!part && isPartVisibleInTree(s.parts, id);
+  }
+
+  /**
+   * 隐藏某零件后：把它和整棵子树从选择 / 孤立 / 编辑范围 / 自由手柄里清掉。
+   * 只动瞬态引用，不改任何子件的 `visible`，所以「显示回去」时子件保持各自原状态。
+   */
+  function clearHiddenSubtreeRefs(s, rootId) {
+    const subtree = new Set([rootId, ...descendants(s.parts, rootId)]);
+    if (s.mode === 'edit' && s.editScopePartId && subtree.has(s.editScopePartId)) {
+      s.mode = 'select';
+      s.editSelection = null;
+      s.editHover = null;
+      s.editScopePartId = null;
+    }
+    s.selectedPartIds = (s.selectedPartIds || []).filter((id) => !subtree.has(id));
+    if (s.selectedPartId && subtree.has(s.selectedPartId)) {
+      s.selectedPartId = s.selectedPartIds.length > 0 ? s.selectedPartIds[s.selectedPartIds.length - 1] : null;
+    }
+    s.isolatePartIds = (s.isolatePartIds || []).filter((id) => !subtree.has(id));
+    if (s.isolatePartId && subtree.has(s.isolatePartId)) {
+      s.isolatePartId = s.isolatePartIds.length === 1 ? s.isolatePartIds[0] : null;
+    }
+    if (s.freeGizmoPartId && subtree.has(s.freeGizmoPartId)) s.freeGizmoPartId = null;
+    if (s.mode === 'bindParent') refreshBindCandidates(s);
   }
 
   function selectionList(s) {
@@ -1910,7 +2029,7 @@ function recordHistory(options = {}) {
       return { ok: true };
     },
     /** 输入真实距离后整体缩放；以世界原点为 anchor，厚度同比缩放。 */
-    applyCalibration(realDistance, unit = 'cm') {
+    applyCalibration(realDistance, unit = 'cm', target = 'model') {
       if (state.mode !== 'calibrate') return { ok: false, error: 'not-calibrating' };
       const points = Array.isArray(state.calibrationPoints) ? state.calibrationPoints : [];
       if (points.length !== 2 || !isFinitePoint(points[0]) || !isFinitePoint(points[1])) {
@@ -1926,17 +2045,34 @@ function recordHistory(options = {}) {
       if (!(factor >= CALIBRATION_MIN_FACTOR && factor <= CALIBRATION_MAX_FACTOR)) {
         return { ok: false, error: 'factor-out-of-range' };
       }
+      // 缩放对象由界面显式选择：
+      //  - model：只缩图纸/零件，参考层保持原样；
+      //  - reference：只缩参考层（参考线/PNG），零件与单位不动；
+      //  - both：图纸 + 参考层一起换算（保持两者相对关系）。
+      const scaleTarget = target === 'reference' ? 'reference' : target === 'both' ? 'both' : 'model';
+      if (scaleTarget !== 'model' && !hasReferenceLayer(state)) {
+        return { ok: false, error: 'no-reference' };
+      }
       // 世界原点固定：保证缩放前后相机绕世界原点旋转的视觉中心不变。
       const anchor = [0, 0];
+      // 只缩参考层时围绕参考层自身中心缩放，视觉上更稳定。
+      const referenceAnchor = scaleTarget === 'reference' ? referencePivot(state) : anchor;
       edit((s) => {
-        scaleModel(s, factor, anchor);
+        if (scaleTarget === 'reference') {
+          scaleReferenceLayer(s, factor, referenceAnchor);
+          s.status = `参考图校准完成：参考图缩放 ×${factor.toFixed(4)}（${realMm.toFixed(2)} mm），零件与模型单位未改动`;
+        } else {
+          scaleModel(s, factor, anchor, { skipReference: scaleTarget === 'model' });
+          s.status = scaleTarget === 'both'
+            ? `尺寸校准完成：图纸与参考层一起缩放 ×${factor.toFixed(4)}（${realMm.toFixed(2)} mm），厚度同步换算`
+            : `尺寸校准完成：${realMm.toFixed(2)} mm，缩放 ×${factor.toFixed(4)}（参考层未改动）；厚度已按比例换算`;
+        }
         s.mode = 'select';
         s.calibrationPoints = [];
         s.calibrationHover = null;
         s.snapVertexId = null;
-        s.status = `尺寸校准完成：${realMm.toFixed(2)} mm，缩放 ×${factor.toFixed(4)}；厚度已按比例换算`;
       });
-      return { ok: true, factor, realMm, measured };
+      return { ok: true, factor, realMm, measured, target: scaleTarget };
     },
 
     // —— 时间轴 ——
@@ -3216,7 +3352,7 @@ function recordHistory(options = {}) {
 
       const ids = selectionIds();
       if (ids.length === 0) return { ok: false, error: 'no-selection' };
-      if (!state.parts[parentId] || state.parts[parentId].visible === false) {
+      if (!state.parts[parentId] || !isPartVisibleInTree(state.parts, parentId)) {
         status('绑定失败：目标零件不可用');
         return { ok: false, error: 'bad-parent' };
       }
@@ -3656,6 +3792,17 @@ function recordHistory(options = {}) {
       return actions.setShowGuides(!state.showGuides);
     },
 
+    /** 参考层 2D 置顶/置底（视图设置，持久化；不改零件可见性）。 */
+    setReferenceOnTop(on) {
+      const next = on === true;
+      if (state.referenceOnTop === next) return { ok: true, unchanged: true };
+      edit((s) => {
+        s.referenceOnTop = next;
+        s.status = next ? '参考图已置顶（仅 2D，可用参考图透明度透看零件）' : '参考图已置底';
+      }, { history: false });
+      return { ok: true, referenceOnTop: next };
+    },
+
     /** SVG 曲线/圆弧采样精度（每整圆分段数，8–128）。 */
     setSvgCurveSegments(value) {
       const next = normalizeSvgCurveSegments(value);
@@ -3706,22 +3853,9 @@ function recordHistory(options = {}) {
       const on = visible !== false;
       if (part.visible === on) return { ok: true, unchanged: true };
       edit((s) => {
+        // 只改自己的开关：子孙的 visible 保持原值，靠「祖先隐藏 → 整棵子树不可见」推导。
         s.parts[partId] = { ...s.parts[partId], visible: on };
-        if (!on) {
-          if (s.mode === 'edit' && s.editScopePartId === partId) {
-            s.mode = 'select';
-            s.editSelection = null;
-            s.editHover = null;
-            s.editScopePartId = null;
-          }
-          s.selectedPartIds = (s.selectedPartIds || []).filter((id) => id !== partId);
-          if (s.selectedPartId === partId) {
-            s.selectedPartId = s.selectedPartIds.length > 0 ? s.selectedPartIds[s.selectedPartIds.length - 1] : null;
-          }
-          s.isolatePartIds = (s.isolatePartIds || []).filter((id) => id !== partId);
-          if (s.isolatePartId === partId) s.isolatePartId = s.isolatePartIds.length === 1 ? s.isolatePartIds[0] : null;
-          if (s.mode === 'bindParent') refreshBindCandidates(s);
-        }
+        if (!on) clearHiddenSubtreeRefs(s, partId);
         s.status = `${on ? '已显示零件' : '已隐藏零件'} ${partId}`;
       });
       return { ok: true, visible: on };
@@ -3733,52 +3867,20 @@ function recordHistory(options = {}) {
     },
 
     /**
-     * 整组可见性：根零件 + 全部子孙一起显示/隐藏。
+     * 整组可见性：只写根零件自己的 `visible`，子孙靠继承隐藏（不遍历改写子件状态）。
+     * 这样「显示回去」时，子件里本来就单独隐藏的仍然隐藏，用户不需要重新勾一遍。
      * 动画模式也允许（时间轴轨道眼睛），一次 edit 进入历史。
      */
     setGroupVisible(rootId, visible) {
       const root = rootId ? state.parts[rootId] : null;
       if (!root) return { ok: false, error: 'no-part' };
-      const group = [];
-      const stack = [rootId];
-      const seen = new Set();
-      while (stack.length > 0) {
-        const id = stack.pop();
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        const part = state.parts[id];
-        if (!part) continue;
-        group.push(id);
-        const children = Array.isArray(part.childrenIds) ? part.childrenIds : [];
-        for (const childId of children) stack.push(childId);
-      }
       const on = visible !== false;
-      const changed = group.some((id) => (state.parts[id].visible !== false) !== on);
-      if (!changed) return { ok: true, unchanged: true };
+      if (root.visible === on) return { ok: true, unchanged: true };
+      const group = [rootId, ...descendants(state.parts, rootId)];
       edit((s) => {
-        for (const id of group) {
-          s.parts[id] = { ...s.parts[id], visible: on };
-        }
-        if (!on) {
-          if (s.mode === 'edit' && s.editScopePartId && group.includes(s.editScopePartId)) {
-            s.mode = 'select';
-            s.editSelection = null;
-            s.editHover = null;
-            s.editScopePartId = null;
-          }
-          const groupSet = new Set(group);
-          s.selectedPartIds = (s.selectedPartIds || []).filter((id) => !groupSet.has(id));
-          if (s.selectedPartId && groupSet.has(s.selectedPartId)) {
-            s.selectedPartId = s.selectedPartIds.length > 0 ? s.selectedPartIds[s.selectedPartIds.length - 1] : null;
-          }
-          s.isolatePartIds = (s.isolatePartIds || []).filter((id) => !groupSet.has(id));
-          if (s.isolatePartId && groupSet.has(s.isolatePartId)) {
-            s.isolatePartId = s.isolatePartIds.length === 1 ? s.isolatePartIds[0] : null;
-          }
-          if (s.freeGizmoPartId && groupSet.has(s.freeGizmoPartId)) s.freeGizmoPartId = null;
-          if (s.mode === 'bindParent') refreshBindCandidates(s);
-        }
-        s.status = `${on ? '已显示' : '已隐藏'}装配组 ${rootId}（${group.length} 个零件）`;
+        s.parts[rootId] = { ...s.parts[rootId], visible: on };
+        if (!on) clearHiddenSubtreeRefs(s, rootId);
+        s.status = `${on ? '已显示' : '已隐藏'}装配组 ${rootId}（${group.length} 个零件，子孙继承跟随）`;
       });
       return { ok: true, visible: on, count: group.length };
     },
@@ -4500,7 +4602,20 @@ function recordHistory(options = {}) {
     /** 生成零件：提交全部合法闭环（手绘 + 参考选取），保留未闭合草稿。 */
     commitDrawParts() {
       const info = buildDraftInfo(state);
-      if (!info.rings.length) {
+      const pendingInferred = Array.isArray(state.inferredRings) ? state.inferredRings : [];
+      if (!info.rings.length && pendingInferred.length === 0) {
+        const reason = info.error === 'branch'
+          ? '生成零件：草稿有分叉点，请先删除多余线段'
+          : info.error === 'open-chain'
+            ? '生成零件：草稿还没有形成闭环'
+            : '没有可生成的轮廓：请先在图纸模式绘制并完成轮廓';
+        status(reason);
+        return { ok: false, error: info.error || 'no-rings', info };
+      }
+      const inferredRings = Array.isArray(state.inferredRings) ? state.inferredRings : [];
+      // 自动预览环与草稿环可能重复（同一批参考边），按坐标签名去重后再 even-odd 分组。
+      const allRings = uniqueRings(inferredRings, info.rings);
+      if (!allRings.length) {
         const reason = info.error === 'branch'
           ? '生成零件：草稿有分叉点，请先删除多余线段'
           : info.error === 'open-chain'
@@ -4511,7 +4626,7 @@ function recordHistory(options = {}) {
       }
       let groups;
       try {
-        groups = evenOddRings(info.rings);
+        groups = evenOddRings(allRings);
       } catch (err) {
         status(`轮廓合并失败：${err?.message || err}`);
         return { ok: false, error: 'merge-failed' };
@@ -4523,7 +4638,13 @@ function recordHistory(options = {}) {
       let created = 0;
       edit((s) => {
         created = appendPartsFromGroups(s, groups);
+        // 不选中新零件，也不退出绘图：保持「绘图」激活，可继续连续绘草图。
+        s.selectedPartIds = [];
+        s.selectedPartId = null;
+        s.selectedEdgeIds = [];
         // 生成 = 本次绘制任务结束：草图整体清空（未闭合部分也清），可用撤销恢复。
+        s.inferredRings = [];
+        s.inferredEdgeIds = [];
         s.drawContours = [];
         s.drawPoints = [];
         s.draftOpenChains = [];
@@ -4660,6 +4781,10 @@ function recordHistory(options = {}) {
       let created = 0;
       edit((s) => {
         created = appendPartsFromGroups(s, groups);
+        // 与手绘生成一致：不自动选中新零件，绘图工具保持激活。
+        s.selectedPartIds = [];
+        s.selectedPartId = null;
+        s.selectedEdgeIds = [];
         s.drawContours = [];
         s.drawPoints = [];
         s.drawPreview = null;
@@ -4676,14 +4801,17 @@ function recordHistory(options = {}) {
     /** 清除所有已完成的绘图轮廓和当前草稿；不删除零件/SVG 参考线。 */
     clearDrawings() {
       const contourCount = Array.isArray(state.drawContours) ? state.drawContours.length : 0;
+      const inferredCount = Array.isArray(state.inferredRings) ? state.inferredRings.length : 0;
       const pointCount = Array.isArray(state.drawPoints) ? state.drawPoints.length : 0;
       const openCount = Array.isArray(state.draftOpenChains) ? state.draftOpenChains.length : 0;
-      if (contourCount === 0 && pointCount === 0 && openCount === 0) {
+      if (contourCount === 0 && inferredCount === 0 && pointCount === 0 && openCount === 0) {
         status('没有可清除的绘图');
         return { ok: false, error: 'empty' };
       }
       edit((s) => {
         s.drawContours = [];
+        s.inferredRings = [];
+        s.inferredEdgeIds = [];
         s.drawPoints = [];
         s.draftOpenChains = [];
         s.drawResume = null;
@@ -4725,14 +4853,22 @@ function recordHistory(options = {}) {
         return { ok: false, error: 'no-segments' };
       }
       let merged;
+      let guideCleanStats = null;
+      // 项目已校准过就乘累计比例，否则参考线会和模型差一个校准系数。
+      const importScale = referenceImportScale(state);
       try {
         // SVG 的 y 轴向下，画布世界坐标 y 轴向上：导入时统一翻转 Y。
         // 新参考文件替换旧参考层，因此不再叠加旧 referenceTransform。
         const worldSegments = parsed.segments.map((seg) => ({
-          a: [seg.a[0], -seg.a[1]],
-          b: [seg.b[0], -seg.b[1]],
+          a: [seg.a[0] * importScale, -seg.a[1] * importScale],
+          b: [seg.b[0] * importScale, -seg.b[1] * importScale],
         }));
         merged = splitAndMerge(worldSegments);
+        // 烘焙整理：贴合拆分（长边中间搭着别的线段端点）+ 共线合并（同一直线多余点）。
+        // 只动参考线图层，让选线推测的图拓扑和目测一致。
+        const normalized = normalizeGuideGraph(merged);
+        merged = normalized.graph;
+        guideCleanStats = normalized.stats;
       } catch (err) {
         status(`SVG 线段求交失败：${err?.message || err}`);
         return { ok: false, error: 'split-failed' };
@@ -4788,9 +4924,72 @@ function recordHistory(options = {}) {
           Object.keys(merged.vertices || {}).length
         } 个可吸附顶点、${Object.keys(merged.lineSegs || {}).length} 条参考线（曲线精度 ${
           state.svgCurveSegments
-        } 段/整圆）`;
+        } 段/整圆）` + guideCleanNote(guideCleanStats) + referenceImportNote(state, importScale);
       });
-      return { ok: true, vertices: Object.keys(merged.vertices || {}).length, segments: Object.keys(merged.lineSegs || {}).length };
+      return {
+        ok: true,
+        vertices: Object.keys(merged.vertices || {}).length,
+        segments: Object.keys(merged.lineSegs || {}).length,
+        cleaned: guideCleanStats,
+      };
+    },
+    /** 整理现有 SVG 参考线：贴合拆分 + 共线合并（一次 edit，可撤销）。 */
+    optimizeGuideLayer() {
+      const guideSegIds = Object.keys(state.lineSegs || {}).filter(
+        (id) => state.lineSegs[id] && state.lineSegs[id].guide === true,
+      );
+      if (guideSegIds.length === 0) {
+        status('没有可整理的 SVG 参考线');
+        return { ok: false, error: 'no-guides' };
+      }
+      const graph = { vertices: {}, lineSegs: {} };
+      const usedVertexIds = new Set();
+      for (const id of guideSegIds) {
+        const seg = state.lineSegs[id];
+        graph.lineSegs[id] = { id, a: seg.a, b: seg.b };
+        usedVertexIds.add(seg.a);
+        usedVertexIds.add(seg.b);
+      }
+      for (const vid of usedVertexIds) {
+        const vertex = state.vertices[vid];
+        if (!vertex || !isFinitePoint(vertex.pos)) continue;
+        graph.vertices[vid] = { id: vid, pos: vertex.pos };
+      }
+      const normalized = normalizeGuideGraph(graph);
+      const stats = normalized.stats;
+      if (!stats.mergedVertices && !stats.splitCuts) {
+        status('参考线已经是最简形式，无需整理');
+        return { ok: true, unchanged: true, stats };
+      }
+      edit((s) => {
+        for (const id of Object.keys(s.lineSegs)) {
+          if (s.lineSegs[id] && s.lineSegs[id].guide === true) delete s.lineSegs[id];
+        }
+        for (const id of Object.keys(s.vertices)) {
+          if (s.vertices[id] && s.vertices[id].guide === true) delete s.vertices[id];
+        }
+        const vertexMap = {};
+        for (const vertex of Object.values(normalized.graph.vertices)) {
+          const id = nextId(s, 'vertex').id;
+          s.counters.vertex = (s.counters.vertex || 1) + 1;
+          vertexMap[vertex.id] = id;
+          s.vertices[id] = { id, pos: [vertex.pos[0], vertex.pos[1]], guide: true };
+        }
+        for (const seg of Object.values(normalized.graph.lineSegs)) {
+          const a = vertexMap[seg.a];
+          const b = vertexMap[seg.b];
+          if (!a || !b) continue;
+          const id = nextId(s, 'seg').id;
+          s.counters.seg = (s.counters.seg || 1) + 1;
+          s.lineSegs[id] = { id, a, b, guide: true };
+        }
+        s.selectedGuideVertexIds = [];
+        s.selectedGuideEdgeIds = [];
+        s.excludedGuideEdgeIds = [];
+        s.guideSelectionStatus = null;
+        s.status = `参考线已整理：${guideCleanSummary(stats)}`;
+      });
+      return { ok: true, stats };
     },
     /** 导入 PNG/JPEG 参考图（dataURL 仅当前会话；尺寸/变换写入持久化元数据）。 */
     importReferenceImage(dataUrl, width, height, name) {
@@ -4807,19 +5006,22 @@ function recordHistory(options = {}) {
       const meta = normalizeReferenceMeta({ name, width: w, height: h });
       const prevMeta = normalizeReferenceMeta(state.referenceMeta);
       const sameSize = !!prevMeta && Math.abs(prevMeta.width - w) < 1e-6 && Math.abs(prevMeta.height - h) < 1e-6;
+      // 已校准项目：新图片按累计比例放置（1 图像像素 = 1 原始单位 × 比例）。
+      const importScale = referenceImportScale(state);
       edit((s) => {
         // 新参考图替换旧参考层（旧 SVG 参考线/旧位图都清掉，零件保留）
         removeGuideLayer(s);
         if (!sameSize) {
-          s.referenceTransform = IDENTITY_2D.slice();
+          s.referenceTransform = [importScale, 0, 0, importScale, 0, 0];
+          s.referenceScale = normalizeReferenceScale(importScale);
+          s.referenceRotation = 0;
         }
         s.referenceImage = { dataUrl, width: w, height: h, name: meta.name };
         s.referenceMeta = meta;
         s.referenceEdit = false;
         s.showGuides = true;
-        s.referenceScale = 1;
-        s.referenceRotation = 0;
-        s.status = `参考图已导入：${meta.name}（${Math.round(w)}×${Math.round(h)}，仅当前会话保留）`;
+        s.status = `参考图已导入：${meta.name}（${Math.round(w)}×${Math.round(h)}，仅当前会话保留）` +
+          referenceImportNote(state, importScale);
       });
       return { ok: true, meta, sameSize };
     },
@@ -4951,6 +5153,28 @@ function recordHistory(options = {}) {
     },
 
     /** 文件 → 新建：先落盘新项目，成功后再清空文档/历史。 */
+    /**
+     * 后端版「另存为新项目」：把当前项目数据复制成一个新项目，原项目保持不变。
+     * 不重置内存文档——调用方通常在成功后刷新页面切到副本。
+     */
+    async duplicateProjectAs(name = '未命名项目') {
+      const projectName = typeof name === 'string' && name.trim() ? name.trim() : '未命名项目';
+      if (!persistence || typeof persistence.createProject !== 'function' || persistence.kind !== 'http') {
+        return { ok: false, error: 'no-backend' };
+      }
+      try {
+        // 先确保源项目最新内容已落盘，再复制。
+        await saveNow();
+        const data = serializeState(state);
+        data.storageVersion = STORAGE_VERSION;
+        data.showNormals = state.showNormals !== false;
+        const project = await persistence.createProject(data, projectName);
+        return { ok: true, project };
+      } catch (err) {
+        console.error('[paper-fold] 另存为新项目失败', err);
+        return { ok: false, error: err && err.message ? err.message : String(err) };
+      }
+    },
     async newProject(name = '未命名项目') {
       const projectName = typeof name === 'string' && name.trim() ? name.trim() : '未命名项目';
       if (persistence && typeof persistence.createProject === 'function') {

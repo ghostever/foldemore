@@ -90,9 +90,16 @@ test('resumed chain joining another open endpoint merges all three pieces', () =
     '<svg xmlns="http://www.w3.org/2000/svg"><rect x="0" y="0" width="40" height="40"/></svg>',
     'rect.svg',
   );
-  const edges = Object.entries(store.get().lineSegs).filter(([, seg]) => seg.guide === true).map(([id]) => id);
-  store.actions.addGuideEdgeToDraft(edges[0]);
-  store.actions.addGuideEdgeToDraft(edges[2]);
+  const guideSegs = Object.entries(store.get().lineSegs)
+    .filter(([, seg]) => seg.guide === true)
+    .map(([id, seg]) => ({ id, ...seg }));
+  // 取两条不相邻的边（参考线顺序会被导入整理重排，不能假设下标）
+  const firstEdge = guideSegs[0];
+  const secondEdge = guideSegs.find((seg) =>
+    seg.a !== firstEdge.a && seg.a !== firstEdge.b && seg.b !== firstEdge.a && seg.b !== firstEdge.b,
+  );
+  store.actions.addGuideEdgeToDraft(firstEdge.id);
+  store.actions.addGuideEdgeToDraft(secondEdge.id);
   assert.equal(store.get().draftOpenChains.length, 2);
   const [first, second] = store.get().draftOpenChains;
   store.actions.startDrawFromPoint({ kind: 'open', chainIndex: 0, pointIndex: first.length - 1 });

@@ -523,6 +523,11 @@ export const CSS = `
   opacity: 0.72;
 }
 
+/* 父级被隐藏 → 子件跟着不可见，但自己的开关保持原样（不划线，只淡化） */
+.pfd-tree-item--inherited-hidden {
+  opacity: 0.55;
+}
+
 .pfd-tree-item--hidden .pfd-tree-name {
   color: var(--dsw-alias-label-secondary);
   text-decoration: line-through;
@@ -879,6 +884,28 @@ export const CSS = `
   cursor: grabbing;
 }
 
+/* 校准弹窗：缩放对象三档开关 */
+.pfd-reference-switches {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+}
+
+.pfd-calibration-target {
+  margin: 2px 0 0;
+  align-self: flex-start;
+}
+
+/* 校准时让点击穿到画布取点；参考图拖动暂时关闭 */
+.pfd-reference-layer--passive {
+  pointer-events: none;
+}
+
+.pfd-reference-layer--passive .pfd-reference-hint {
+  display: none;
+}
+
 .pfd-reference-hint {
   position: absolute;
   top: 84px;
@@ -1025,7 +1052,7 @@ export const CSS = `
 }
 
 .pfd-swatch--outline {
-  background: #FFD400;
+  background: #D8516B;
 }
 
 
@@ -1059,6 +1086,22 @@ export const CSS = `
 
 .pfd-align-selected-name {
   color: #1B254B;
+}
+
+/* 对齐选项活在「操作」区块内：和操作按钮之间用一条虚线分开，不再单独成块 */
+.pfd-align-inline {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px dashed #C9C2B2;
+}
+
+.pfd-align-inline .pfd-subsection-label {
+  margin: 0;
+  color: #1B254B;
+  font-size: 11px;
 }
 
 .pfd-align-ground {
@@ -3219,6 +3262,56 @@ export const CSS = `
   background: #FFF8D9;
 }
 
+/* 零件右键菜单（画布 / 左栏共用） */
+.pfd-context-menu {
+  position: fixed;
+  z-index: 95;
+  width: 192px;
+  padding: 5px;
+  border: 1.5px solid #1B254B;
+  border-radius: 11px;
+  background: #FDFBF7;
+  box-shadow: 0 5px 0 rgb(27 37 75 / 12%);
+}
+
+.pfd-context-menu-title {
+  padding: 3px 9px 4px;
+  overflow: hidden;
+  color: #676D89;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pfd-context-menu-item {
+  display: block;
+  width: 100%;
+  height: 31px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #1B254B;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pfd-context-menu-item:hover {
+  background: #FFF8D9;
+}
+
+.pfd-context-menu-item--danger {
+  color: #C63B2F;
+}
+
+.pfd-context-menu-item--danger:hover {
+  background: #FDE7E4;
+}
+
 .pfd-file-menu-label {
   padding: 3px 9px 2px;
   color: #676D89;
@@ -4187,6 +4280,39 @@ export const CSS = `
   padding-top: 6px;
   border-top: 1px solid var(--dsw-alias-border-l1);
 }
+
+/* 删除这类危险动作单独靠右，和常用动作拉开距离 */
+.pfd-actions--end {
+  justify-content: flex-end;
+}
+
+/* 零件区块内「属性 → 操作」的分隔线 */
+.pfd-stack-divider {
+  height: 1px;
+  margin: 4px 0 2px;
+  background: var(--dsw-alias-border-l1);
+}
+
+/* 「零件数据」调试行默认折叠 */
+.pfd-detail {
+  margin-top: 2px;
+}
+
+.pfd-detail-summary {
+  cursor: pointer;
+  color: #676D89;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  list-style-position: inside;
+}
+
+.pfd-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+}
 .pfd-mode-tools {
   flex: 1 1 auto;
   min-width: 0;
@@ -4893,6 +5019,10 @@ body.pfd-resizing {
   background: var(--pfd-accent);
   color: var(--pfd-ink);
   font-weight: 800;
+}
+.pfd-segment:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
 }
 .pfd-segment--face-a.pfd-segment--active {
   background: #FFDD00;

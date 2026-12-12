@@ -36,7 +36,8 @@
  *    选中件高亮红 #FF3B30、父件青 #00E5FF（颜色缓存，仅变化时 setColor）；
  *  - 选中零件整体 silhouette 外轮廓：基于当前渲染几何（thickMesh / sheetMesh）
  *    的正/背面与边邻接计算 silhouette，屏幕空间 ribbon 只画外侧半宽，
- *    明黄 #FFD400、宽度 edgeWidth*2+1（≥3px）、depthTest=true、renderOrder 25。
+ *    默认粉红 #D8516B（全局设置「选中高亮」可改，默认避开 A 面黄）、宽度 edgeWidth*2+1（≥3px）、
+ *    depthTest=true、renderOrder 25；选中零件的顶点圆点也用同一高亮色。
  *
  * V9 增量：
  * V15 增量（自由零件手柄）：
@@ -82,9 +83,16 @@
  *    `MeshBasicMaterial` 的屏幕尺寸小四边形绘制，WebGL2 下仍用 Points（均为契约允许材质）。
  */
 
+import { partLabelAnchors } from './auto-loops.js';
 import * as THREE from 'three/webgpu';
 import { computeMatrices } from '../core/fold.js';
-import { DEFAULT_EDGE_SMOOTH_ANGLE, DEFAULT_UI_COLORS, foldAngle, normalizeWorldOffset } from '../core/model.js';
+import {
+  DEFAULT_EDGE_SMOOTH_ANGLE,
+  DEFAULT_UI_COLORS,
+  foldAngle,
+  normalizeWorldOffset,
+  isPartVisibleInTree,
+} from '../core/model.js';
 import { hingeBevelSegments, hingeOmitSegments, hingeStage } from '../core/hinge.js';
 import { turnAngleDeg } from '../core/geom.js';
 import { buildHingeCutRings, buildSheetGeometry, buildThicknessGeometry, SHEET_OFFSET } from '../core/thickness.js';
@@ -107,13 +115,17 @@ const NORMAL_HEAD_RATIO = 0.3; // 箭头头部长度占比
 const NORMAL_WIDTH_RATIO = 0.12; // 箭头头部宽度占比
 const NORMAL_RENDER_ORDER = 30;
 const NORMAL_COLOR_SELECTED = 0xd8516b; // 选中零件的法线箭头（纸感粉红）
-const OUTLINE_COLOR = 0xffd84f; // 选中零件整体 silhouette 外轮廓（荧光黄）
+// 选中零件 silhouette 外轮廓 / 选中顶点圆点的默认色；全局设置里可改（uiColors.selection）。
+const OUTLINE_COLOR = DEFAULT_UI_COLORS.selection;
+let lastOutlineHex = '';
 const OUTLINE_MIN_PX = 3; // 外轮廓最小屏幕宽度
 const OUTLINE_RENDER_ORDER = 25; // 高于普通边线（14/15/16），低于铰链
 const OUTLINE_INNER_OVERLAP_PX = 0.5; // 内侧重叠，防缝隙
+// 顶点数超过该值的零件：逐边 silhouette/顶点圆点会糊成一坨且拖慢渲染，
+// 选中时改用包围盒外框表示，顶点圆点不再绘制。
+const DENSE_PART_VERTEX_LIMIT = 300;
 
 const VERTEX_PX = 7; // 顶点圆点屏幕像素
-const PART_VERTEX_COLOR = 0xffd400; // 零件拥有的顶点（黄色圆点，醒目）
 const GUIDE_VERTEX_COLOR = 0x245a66; // 导入参考点（深青，米白背景可辨）
 const GUIDE_VERTEX_RENDER_ORDER = 2; // 参考点层（低于所有前景覆盖层）
 const SNAP_PX = 11; // 吸附点标记屏幕像素
@@ -176,6 +188,9 @@ const GUIDE_COLOR = 0x2f6f7e; // SVG 参考线：深青，替代米白上发虚�
 const GUIDE_OPACITY = 0.85;
 const GUIDE_Z = -0.01; // 世界平铺坐标 z，放在零件/网格下方
 const GUIDE_RENDER_ORDER = -12; // 低于零件边线（14/15/16），高于网格（-21/-20）
+/** 参考层置顶时的 renderOrder：高于选中外轮廓（25），低于铰链（999）与 DOM 手柄/草图层。 */
+const REFERENCE_TOP_RENDER_ORDER = 40;
+let referenceLayerOnTop = null; // 当前实际应用的置顶状态（避免每帧改材质）
 
 // PNG 参考图（透明贴图，位于参考线/参考点下方）
 const REFERENCE_IMG_Z = -0.02;
@@ -718,6 +733,27 @@ export function createScene({
         pointsMat.needsUpdate = true;
         quadMat.needsUpdate = true;
       },
+      setColor(hex) {
+        try {
+          pointsMat.color.set(hex);
+          quadMat.color.set(hex);
+        } catch {
+          /* 非法颜色保持原样 */
+        }
+      },
+      setDepthTest(flag) {
+        const next = !!flag;
+        if (pointsMat.depthTest === next && quadMat.depthTest === next) return;
+        pointsMat.depthTest = next;
+        quadMat.depthTest = next;
+        pointsMat.needsUpdate = true;
+        quadMat.needsUpdate = true;
+      },
+      setRenderOrder(order) {
+        if (!isNum(order)) return;
+        points.renderOrder = order;
+        quads.renderOrder = order + 1;
+      },
       getCount() {
         return list.length;
       },
@@ -740,8 +776,6 @@ export function createScene({
     };
   }
 
-  // 顶部层：仅零件拥有的顶点（青蓝）
-  const vertexDots = createDotLayer(PART_VERTEX_COLOR, VERTEX_PX, 30, { round: true });
   // 吸附/悬停标记（橙色，保持最上）
   const snapDots = createDotLayer(COLORS.snap, SNAP_PX, 32);
   // 底层：导入参考点（灰色，depthTest 让它被零件遮挡），z 与参考线一致
@@ -785,8 +819,6 @@ export function createScene({
   overlayGroup.add(
     guideVertexDots.points,
     guideVertexDots.quads,
-    vertexDots.points,
-    vertexDots.quads,
     snapDots.points,
     snapDots.quads,
     draft.contours,
@@ -913,6 +945,7 @@ export function createScene({
    */
   function updateGuideLines(state) {
     if (disposed) return;
+    applyReferenceLayerOrder(state);
     const segs = (state && state.lineSegs) || {};
     const verts = (state && state.vertices) || {};
     const parts = (state && state.parts) || {};
@@ -1185,9 +1218,31 @@ export function createScene({
     }
   }
 
+  /**
+   * 参考层 2D 置顶/置底：
+   * - 置底（默认）：z<0 + depthTest，零件正常遮挡；
+   * - 置顶：关闭深度测试并抬高 renderOrder，画在零件/边线/选中外轮廓之上，
+   *   但仍低于铰链线（999）与 DOM 手柄/草图层，保证编辑提示不被吞掉。
+   */
+  function applyReferenceLayerOrder(state) {
+    const onTop = currentView !== '3d' && !!state && state.referenceOnTop === true;
+    if (referenceLayerOnTop === onTop) return;
+    referenceLayerOnTop = onTop;
+    referenceMesh.renderOrder = onTop ? REFERENCE_TOP_RENDER_ORDER : REFERENCE_IMG_RENDER_ORDER;
+    referenceMaterial.depthTest = !onTop;
+    referenceMaterial.needsUpdate = true;
+    guideLines.renderOrder = onTop ? REFERENCE_TOP_RENDER_ORDER + 1 : GUIDE_RENDER_ORDER;
+    guideMaterial.depthTest = !onTop;
+    guideMaterial.needsUpdate = true;
+    guideVertexDots.setRenderOrder(onTop ? REFERENCE_TOP_RENDER_ORDER + 2 : GUIDE_VERTEX_RENDER_ORDER);
+    guideVertexDots.setDepthTest(!onTop);
+    requestRender();
+  }
+
   /** 同步参考图：尺寸/贴图/仿射矩阵/可见性（贴图异步加载完成前隐藏旧图） */
   function updateReferenceImage(state) {
     if (disposed) return;
+    applyReferenceLayerOrder(state);
     referenceMaterial.opacity = referenceLayerOpacity(state);
     applyReferenceMatrix(state);
     const size = referenceImageSize(state);
@@ -4679,6 +4734,8 @@ export function createScene({
   const _olPn = new THREE.Vector3();
   const _olPxMid = { x: 0, y: 0 };
   const _olPxThird = { x: 0, y: 0 };
+  const _olPxA = { x: 0, y: 0 };
+  const _olPxB = { x: 0, y: 0 };
   const _olTmpLocal = new THREE.Vector3();
 
   /** 当前实际渲染的几何：厚度>0 用 thickMesh，否则 sheetMesh */
@@ -4786,6 +4843,11 @@ export function createScene({
       // 优先用相邻“正面”三角形的第三顶点判断屏幕内侧方向
       const thirdPoint = edge.frontThird || edge.third;
       if (!silhouette || !thirdPoint) continue;
+      // 亚像素短边（SVG 曲线展开出的密集点）叠出来只会糊成一坨，直接跳过。
+      projectPx(edge.a, _olPxA);
+      projectPx(edge.b, _olPxB);
+      if (!isNum(_olPxA.x) || !isNum(_olPxB.x)) continue;
+      if (Math.hypot(_olPxB.x - _olPxA.x, _olPxB.y - _olPxA.y) < 1.5) continue;
       _olMid.copy(edge.a).add(edge.b).multiplyScalar(0.5);
       projectPx(_olMid, _olPxMid);
       projectPx(thirdPoint, _olPxThird);
@@ -4808,6 +4870,49 @@ export function createScene({
     }
     if (quads.length === 0) return null;
     return buildRibbonGeometry(rec, quads, builderWidth, 0);
+  }
+
+  /** 零件环上的点数合计（含孔），用于判断“密集多边形”。 */
+  function ringPointCount(rings) {
+    if (!Array.isArray(rings)) return 0;
+    let count = 0;
+    for (const ring of rings) {
+      if (Array.isArray(ring)) count += ring.length;
+    }
+    return count;
+  }
+
+  /** 密集零件的选中外框：用包围盒 4 条边代替逐边 silhouette，避免糊成一坨。 */
+  function buildBboxOutlineGeometry(rec, edgeWidthPx) {
+    const rings = rec.ringsRef;
+    if (!Array.isArray(rings) || rings.length === 0) return null;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const ring of rings) {
+      if (!Array.isArray(ring)) continue;
+      for (const point of ring) {
+        const p = pointXY(point);
+        if (!p) continue;
+        if (p[0] < minX) minX = p[0];
+        if (p[0] > maxX) maxX = p[0];
+        if (p[1] < minY) minY = p[1];
+        if (p[1] > maxY) maxY = p[1];
+      }
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+    const corners = [
+      [minX, minY],
+      [maxX, minY],
+      [maxX, maxY],
+      [minX, maxY],
+    ];
+    const segments = corners.map((corner, index) => {
+      const next = corners[(index + 1) % corners.length];
+      return [
+        [corner[0], corner[1], 0],
+        [next[0], next[1], 0],
+      ];
+    });
+    return buildRibbonGeometry(rec, segments, Math.max(OUTLINE_MIN_PX, edgeWidthPx * 2 + 1), 0);
   }
 
   /** 重建所有零件的 ribbon 几何（相机/宽度/轮廓变化时调用） */
@@ -4870,7 +4975,11 @@ export function createScene({
       if (selectedSet.has(rec.id)) {
         const width = edgeWidthOf(state);
         rec.outlineWidthPx = Math.max(OUTLINE_MIN_PX, width * 2 + 1);
-        setGeometry(rec.outlineMesh, buildOutlineGeometry(rec, width) || new THREE.BufferGeometry());
+        const denseOutline = ringPointCount(rec.ringsRef) > DENSE_PART_VERTEX_LIMIT;
+        const outlineGeometry = denseOutline
+          ? buildBboxOutlineGeometry(rec, width)
+          : buildOutlineGeometry(rec, width);
+        setGeometry(rec.outlineMesh, outlineGeometry || new THREE.BufferGeometry());
       } else {
         rec.outlineWidthPx = 0;
         setGeometry(rec.outlineMesh, new THREE.BufferGeometry());
@@ -6692,6 +6801,12 @@ export function createScene({
 
   function updatePartAppearance(state) {
     if (!state) return;
+    // 选中高亮色由全局设置提供：变一次就刷新共享 silhouette 材质。
+    const outlineHex = (state.uiColors && state.uiColors.selection) || DEFAULT_UI_COLORS.selection;
+    if (outlineHex !== lastOutlineHex) {
+      lastOutlineHex = outlineHex;
+      MAT.outline.color.set(outlineHex);
+    }
     const selectedPartId = state.selectedPartId || null;
     const selectedIds = selectedPartIdSet(state);
     const hoverPartId = state.hoverPartId || null;
@@ -6738,7 +6853,8 @@ export function createScene({
 
     for (const rec of partRecords.values()) {
       const part = parts[rec.id];
-      const partVisible = !part || part.visible !== false;
+      // 有效可见性：自己可见且所有祖先可见（隐藏装配组只写根，子孙继承隐藏）。
+      const partVisible = !part || isPartVisibleInTree(parts, rec.id);
       const isolatedOut = isolateIds.size > 0 && !isolateIds.has(rec.id);
       rec.group.visible = partVisible && !isolatedOut;
       // bindParent 模式：非候选零件半透明（选中子件也 dim），合法候选正常
@@ -6903,6 +7019,7 @@ export function createScene({
     vertices: null,
     parts: null,
     showGuides: null,
+    selection: null,
     markId: null,
     contours: null,
     drawPoints: null,
@@ -6926,10 +7043,14 @@ export function createScene({
     obj.visible = true;
   }
 
+  /**
+   * 2D 顶点圆点：只画参考点（导入参考线/游离顶点）。
+   * 零件顶点不再常驻画点——密集多边形会糊成一坨且拖慢渲染；
+   * 可吸顶点改为「hover/吸附时才出现」的提示（DOM 橙点 / 编辑橙色圈）。
+   */
   function rebuildVertexDots(state) {
     const verts = (state && state.vertices) || {};
     const segs = (state && state.lineSegs) || {};
-    // 零件拥有的顶点集合（来自各 part.edgeIds 的线段端点）
     const owned = new Set();
     for (const part of Object.values((state && state.parts) || {})) {
       for (const edgeId of (part && part.edgeIds) || []) {
@@ -6940,7 +7061,6 @@ export function createScene({
         }
       }
     }
-    const partList = [];
     const guideList = [];
     for (const id of Object.keys(verts)) {
       if (hiddenVertexIds.has(id)) continue;
@@ -6950,9 +7070,7 @@ export function createScene({
       // 参考点判定：guide 标记优先，其次是不被任何零件引用的 loose 顶点
       const isGuide = v.guide === true || !owned.has(id);
       if (isGuide) guideList.push(p);
-      else partList.push(p);
     }
-    vertexDots.setPositions(partList);
     guideVertexDots.setPositions(guideList);
   }
 
@@ -7023,11 +7141,17 @@ export function createScene({
     const branchPoints = draftInfo && Array.isArray(draftInfo.branchPoints) ? draftInfo.branchPoints : [];
     const ringGuideIds = new Set(draftInfo && Array.isArray(draftInfo.ringGuideIds) ? draftInfo.ringGuideIds : []);
     const ignoredGuideIds = new Set(draftInfo && Array.isArray(draftInfo.ignoredGuideIds) ? draftInfo.ignoredGuideIds : []);
-    const guideEdgeIds = draftInfo && Array.isArray(draftInfo.guideEdgeIds)
+    // 自动推测的闭环：让对应参考边进入“闭环实线”高亮，和单条双击结果同款样式。
+    const inferredEdgeIds = active && state && Array.isArray(state.inferredEdgeIds) ? state.inferredEdgeIds : [];
+    for (const id of inferredEdgeIds) ringGuideIds.add(id);
+    const baseGuideEdgeIds = draftInfo && Array.isArray(draftInfo.guideEdgeIds)
       ? draftInfo.guideEdgeIds
       : (state && state.guideSelectionStatus && Array.isArray(state.guideSelectionStatus.edgeIds)
         ? state.guideSelectionStatus.edgeIds
         : []);
+    const guideEdgeIds = inferredEdgeIds.length > 0
+      ? [...new Set([...baseGuideEdgeIds, ...inferredEdgeIds])]
+      : baseGuideEdgeIds;
     const hasSketch = showSketch && (contours.length > 0 || points.length > 0 || openChains.length > 0);
     const hasGuideSelection = showSketch && (guideSelected.length > 0 || guideEdgeIds.length > 0);
     const hasEditOverlay = showEditOverlay && (!!editHover || !!editSelection || editSelectionList.length > 0 ||
@@ -7061,6 +7185,33 @@ export function createScene({
     const draftColor = uiColors.draft || DEFAULT_UI_COLORS.draft;
     const openColor = uiColors.open || DEFAULT_UI_COLORS.open;
     const branchColor = uiColors.branch || DEFAULT_UI_COLORS.branch;
+    // 预览中的待生成零件编号：每个零件外环中心一个小编号（洞环不标）。
+    const showPartLabels = showSketch && !!state && Array.isArray(state.inferredRings) && state.inferredRings.length > 0;
+    const pendingGroups = showPartLabels && Array.isArray(state.pendingPartGroups) ? state.pendingPartGroups : [];
+    const partLabels = [];
+    if (pendingGroups.length > 0) {
+      for (const anchor of partLabelAnchors(pendingGroups)) {
+        const group = pendingGroups[anchor.index - 1];
+        const outer = group && group[0];
+        if (!Array.isArray(outer)) continue;
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const point of outer) {
+          const projected = pointXY(point);
+          if (!projected) continue;
+          const sp = gizmoWorldToScreen(projected[0], projected[1]);
+          minX = Math.min(minX, sp.x);
+          maxX = Math.max(maxX, sp.x);
+          minY = Math.min(minY, sp.y);
+          maxY = Math.max(maxY, sp.y);
+        }
+        if (!(maxX - minX >= 18 && maxY - minY >= 14)) continue;
+        const screen = gizmoWorldToScreen(anchor.x, anchor.y);
+        partLabels.push({ x: screen.x, y: screen.y, index: anchor.index });
+      }
+    }
 
     const dataSig = JSON.stringify([
       contours, points, openChains, preview, editHover, editSelection,
@@ -7069,6 +7220,7 @@ export function createScene({
       showSketch, showEditOverlay, uiColors.draft, uiColors.interaction, uiColors.open, uiColors.branch,
       editing, guideSelected, state && state.drawSnapType,
       rings, openPoints, branchPoints, [...ringGuideIds], [...ignoredGuideIds], guideEdgeIds,
+      partLabels,
     ]);
     const sig = camSig + '|' + dataSig;
     if (sig === draftSvgSig) {
@@ -7296,6 +7448,43 @@ export function createScene({
       dot.setAttribute('fill', '#FF8800');
       svg.appendChild(dot);
     }
+    }
+    // 预览零件编号：放在最后，压在手柄/标注之上，便于一眼对应“会生成几个零件”。
+    for (const label of partLabels) {
+      const badge = document.createElementNS(SVG_NS, 'g');
+      badge.setAttribute('class', 'pfd-part-order-label');
+      // 白色光晕：外层柔光 + 白环，让蓝底编号在任意底色上都清楚。
+      const glow = document.createElementNS(SVG_NS, 'circle');
+      glow.setAttribute('cx', String(label.x));
+      glow.setAttribute('cy', String(label.y));
+      glow.setAttribute('r', '11.5');
+      glow.setAttribute('fill', '#FDFBF7');
+      glow.setAttribute('fill-opacity', '0.35');
+      badge.appendChild(glow);
+      const halo = document.createElementNS(SVG_NS, 'circle');
+      halo.setAttribute('cx', String(label.x));
+      halo.setAttribute('cy', String(label.y));
+      halo.setAttribute('r', '9.8');
+      halo.setAttribute('fill', '#FDFBF7');
+      halo.setAttribute('fill-opacity', '0.95');
+      badge.appendChild(halo);
+      const circle = document.createElementNS(SVG_NS, 'circle');
+      circle.setAttribute('cx', String(label.x));
+      circle.setAttribute('cy', String(label.y));
+      circle.setAttribute('r', '8.2');
+      circle.setAttribute('fill', interactionColor);
+      badge.appendChild(circle);
+      const text = document.createElementNS(SVG_NS, 'text');
+      text.setAttribute('x', String(label.x));
+      text.setAttribute('y', String(label.y));
+      text.setAttribute('text-anchor', 'middle');
+      text.setAttribute('dominant-baseline', 'central');
+      text.setAttribute('font-size', '11');
+      text.setAttribute('font-weight', '700');
+      text.setAttribute('fill', '#FFFFFF');
+      text.textContent = String(label.index);
+      badge.appendChild(text);
+      svg.appendChild(badge);
     }
   }
 
@@ -7577,16 +7766,23 @@ export function createScene({
     if (!state) return;
     const showGuides = state.showGuides !== false;
     const vertexSig = vertexPositionsSignature(state.vertices);
+    // 选中集合/选中色变化时也要重算顶点层（选中零件顶点用高亮色）。
+    const selectionSig =
+      Array.from(selectedPartIdSet(state)).sort().join('|') +
+      '|' +
+      ((state.uiColors && state.uiColors.selection) || DEFAULT_UI_COLORS.selection);
     if (
       overlayCache.vertices !== state.vertices ||
       overlayCache.parts !== state.parts ||
       overlayCache.showGuides !== showGuides ||
-      overlayCache.vertexSig !== vertexSig
+      overlayCache.vertexSig !== vertexSig ||
+      overlayCache.selection !== selectionSig
     ) {
       overlayCache.vertices = state.vertices;
       overlayCache.parts = state.parts;
       overlayCache.showGuides = showGuides;
       overlayCache.vertexSig = vertexSig;
+      overlayCache.selection = selectionSig;
       rebuildVertexDots(state);
       overlayCache.markId = undefined; // 顶点/参考线可见性变化时强制重算标记点
     }
@@ -7594,9 +7790,12 @@ export function createScene({
     if (overlayCache.markId !== markId) {
       rebuildMarkDot(state);
     }
-    if (overlayCache.contours !== state.drawContours) {
+    const inferredRings = Array.isArray(state.inferredRings) ? state.inferredRings : null;
+    if (overlayCache.contours !== state.drawContours || overlayCache.inferredRings !== inferredRings) {
       overlayCache.contours = state.drawContours;
-      rebuildContourLines(state.drawContours || []);
+      overlayCache.inferredRings = inferredRings;
+      // 推测出的闭环以实线预览（和已完成草图轮廓同样渲染），确认后再生成零件。
+      rebuildContourLines([...(state.drawContours || []), ...(inferredRings || [])]);
     }
     if (overlayCache.drawPoints !== state.drawPoints) {
       overlayCache.drawPoints = state.drawPoints;
@@ -7843,7 +8042,6 @@ export function createScene({
 
       // 2D 顶点圆点的屏幕像素→世界尺寸换算
       const wpp = worldPerPixel2D();
-      vertexDots.setWorldPerPx(wpp);
       snapDots.setWorldPerPx(wpp);
       guideVertexDots.setWorldPerPx(wpp);
       calibrationDots.setWorldPerPx(wpp);
@@ -8127,7 +8325,7 @@ export function createScene({
   function isPartPickable(state, partId) {
     if (!state) return true;
     const part = state.parts ? state.parts[partId] : null;
-    if (!part || part.visible === false) return false;
+    if (!part || !isPartVisibleInTree(state.parts, partId)) return false;
     const isolateIds = isolatePartIdSet(state);
     if (isolateIds.size > 0 && !isolateIds.has(partId)) return false;
     if (isBindParentMode(state) && !bindCandidateIdSet(state).has(partId)) return false;
@@ -8137,7 +8335,7 @@ export function createScene({
   function partEffectiveVisible(state, partId) {
     const part = state.parts ? state.parts[partId] : null;
     if (!part) return false;
-    if (part.visible === false) return false;
+    if (!isPartVisibleInTree(state.parts, partId)) return false;
     const isolateIds = isolatePartIdSet(state);
     if (isolateIds.size > 0 && !isolateIds.has(partId)) return false;
     return true;
@@ -8272,12 +8470,12 @@ export function createScene({
 
   function updateViewVisibility() {
     const is2D = currentView !== '3d';
+    if (currentState) applyReferenceLayerOrder(currentState);
     if (is2D) hideHingeDial();
     const showGuides = !currentState || currentState.showGuides !== false;
     if (axisOverlay) axisOverlay.style.display = is2D ? 'none' : 'block';
     gridAxes.visible = !is2D && gridGroup.visible;
     overlayGroup.visible = is2D;
-    vertexDots.setVisible(is2D);
     guideVertexDots.setVisible(is2D && showGuides);
     snapDots.setVisible(false); // 2D hover/snap 标记改由 DOM 层绘制
     if (currentState) rebuildCalibrationOverlay(currentState);
@@ -9335,7 +9533,6 @@ export function createScene({
   }
 
   function updateDotPixelRatio() {
-    vertexDots.setPixelRatio(dpr);
     snapDots.setPixelRatio(dpr);
     guideVertexDots.setPixelRatio(dpr);
   }
@@ -9479,7 +9676,6 @@ export function createScene({
         ready = true;
         isWebGPUBackend = !!(renderer.backend && renderer.backend.isWebGPUBackend === true);
         backendName = isWebGPUBackend ? 'webgpu' : 'webgl2';
-        vertexDots.setBackendWebGPU(isWebGPUBackend);
         snapDots.setBackendWebGPU(isWebGPUBackend);
         guideVertexDots.setBackendWebGPU(isWebGPUBackend);
         updateViewVisibility();
@@ -9576,7 +9772,6 @@ export function createScene({
     hingeDial.el = null;
     hingeDial.labelEl = null;
 
-    vertexDots.dispose();
     snapDots.dispose();
     guideVertexDots.dispose();
     calibrationDots.dispose();
@@ -9811,7 +10006,7 @@ export function createScene({
             visible: rec.outlineMesh.visible,
             widthPx: rec.outlineWidthPx,
             segments: oAttrAll ? Math.round(oAttrAll.count / 6) : 0,
-            color: '#FFD400',
+            color: '#' + MAT.outline.color.getHexString(),
             renderOrder: rec.outlineMesh.renderOrder,
           };
         }
@@ -10094,12 +10289,8 @@ export function createScene({
         ribbonRebuilds: ribbonRebuildCount,
         axisGizmoNodes: axisOverlay ? axisOverlay.childNodes.length : 0,
         markVertexId: overlayCache.markId || null,
-        partVertexCount: vertexDots.getCount(),
         guideVertexCount: guideVertexDots.getCount(),
         guideVertexVisible: guideVertexDots.isVisible(),
-        vertexDotCount: vertexDots.getCount(),
-        partVertexColor: '#' + vertexDots.points.material.color.getHexString(),
-        partVertexRound: !!vertexDots.points.material.map,
         guideVertexRound: !!guideVertexDots.points.material.map,
         guideVertexColor: '#' + guideVertexDots.points.material.color.getHexString(),
         guideFirstPositions: (() => {
@@ -10118,24 +10309,11 @@ export function createScene({
           if (!attr || !attr.array) return [];
           return Array.from(attr.array.slice(0, 6));
         })(),
-        partVertexFirstPositions: (() => {
-          const attr =
-            vertexDots.points.geometry && vertexDots.points.geometry.attributes
-              ? vertexDots.points.geometry.attributes.position
-              : null;
-          if (!attr || !attr.array) return [];
-          return Array.from(attr.array.slice(0, 6));
-        })(),
         guideVertexZ: GUIDE_Z,
         guideVertexDepthTest: !!guideVertexDots.points.material.depthTest,
         draftOrders: [draft.contours.renderOrder, draft.points.renderOrder, draft.preview.renderOrder],
         draftColor: '#' + MAT.draftContour.color.getHexString(),
-        dotOrders: [
-          vertexDots.points.renderOrder,
-          vertexDots.quads.renderOrder,
-          snapDots.points.renderOrder,
-          snapDots.quads.renderOrder,
-        ],
+        dotOrders: [snapDots.points.renderOrder, snapDots.quads.renderOrder],
         ...getParentLinkStats(),
       };
     },

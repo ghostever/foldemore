@@ -1,0 +1,72 @@
+# GitHub 是 Gitee 的镜像：tag 由本地 release-public.mjs 推送到 Gitee 并上传资产后，
+# 再推送到 GitHub 触发本 workflow；这里只下载 Gitee 的同一 zip，不重新构建。
+name: Release mirror
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  mirror-release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
+      ASSET: foldemore-${{ github.ref_name }}.zip
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download asset from Gitee (with retry)
+        run: |
+          set -euo pipefail
+          URL="https://gitee.com/kacord/foldemore/releases/download/${TAG}/${ASSET}"
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            echo "Download attempt ${attempt}: ${URL}"
+            if curl -fL --retry 2 --retry-delay 5 -o "${ASSET}" "${URL}"; then
+              break
+            fi
+            sleep 10
+          done
+          test -s "${ASSET}" || { echo "Gitee asset download failed"; exit 1; }
+          ls -l "${ASSET}"
+
+      - name: Verify asset build info
+        run: |
+          set -euo pipefail
+          unzip -p "${ASSET}" build-info.json > /tmp/build-info.json
+          TAG_COMMIT="$(git rev-parse "${TAG}^{commit}")"
+          export TAG_COMMIT
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const info = JSON.parse(fs.readFileSync('/tmp/build-info.json', 'utf8'));
+          const tag = process.env.TAG;
+          const expectedVersion = tag.replace(/^v/, '');
+          if (info.version !== expectedVersion) {
+            throw new Error(`build-info.version ${info.version} != ${expectedVersion}`);
+          }
+          if (info.commit !== process.env.TAG_COMMIT) {
+            throw new Error(`build-info.commit ${info.commit} != tag commit ${process.env.TAG_COMMIT}`);
+          }
+          console.log(`verified version=${info.version} commit=${info.commit}`);
+          NODE
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSET}" --clobber
+            gh release edit "${TAG}" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "${TAG}" "${ASSET}" \
+              --title "Foldemore ${TAG#v}" \
+              --notes-file RELEASE_NOTES.md
+          fi
+          gh release view "${TAG}" --json tagName,url,assets

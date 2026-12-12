@@ -19,7 +19,7 @@ import React from 'react';
 import { avoidanceAxisOffset, isAvoidanceActive } from '../core/fold.js';
 import { applyWorldTransformToRoots, computeFaceMating, computeFaceToGround, computePartAlignment } from '../core/align.js';
 import { collectSubtreeIds, decomposeFreeMatrix } from '../core/timeline.js';
-import { DEFAULT_COLORS, DEFAULT_UI_COLORS, bakeWorldOffsetState, deserializeState, foldStepLimit, isFreePart, isRootPart, normalizeHexColor, serializeState } from '../core/model.js';
+import { DEFAULT_COLORS, DEFAULT_UI_COLORS, bakeWorldOffsetState, deserializeState, foldStepLimit, isFreePart, isPartVisibleInTree, isRootPart, normalizeHexColor, serializeState } from '../core/model.js';
 import { createScene } from './scene.js';
 import { createInteract2D } from './interact2d.js';
 import { ChannelIcon, ChevronIcon, KeyframeIcon, KeyframeStepIcon, DrawIcon, CalibrateIcon, MeasureIcon, FitIcon } from './icons.js';
@@ -968,7 +968,6 @@ const PANEL_SECTION_ALIAS = {
   texture: 'material',
   material: 'material',
   snapshots: 'snapshots',
-  align: 'align',
   global: 'parts',
 };
 
@@ -982,7 +981,6 @@ const DEFAULT_COLLAPSED_SECTIONS = {
   draw: true,
   material: true,
   reference: true,
-  align: true,
   snapshots: true,
 };
 
@@ -1103,6 +1101,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const [state, setState] = React.useState(() => safeCall(() => store.get(), null) || {});
     const [sceneError, setSceneError] = React.useState('');
     const [bindToast, setBindToast] = React.useState('');
+    const bindToastTimerRef = React.useRef(null);
     const [collapsedTreeIds, setCollapsedTreeIds] = React.useState(() => new Set());
     const [backend, setBackend] = React.useState('');
     // 右栏面板：零件 / 参考图 / 全局设置（无页签，按交互自动切换）
@@ -1119,7 +1118,12 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const panelBodyRef = React.useRef(null);
     // 删除确认条：纯 UI 状态，非阻塞确认
     const [deleteConfirmOpen, setDeleteConfirmOpen] = React.useState(false);
+    // 零件右键菜单（画布 / 左栏共用）：{ x, y, partId }
+    const [partMenu, setPartMenu] = React.useState(null);
+    const partMenuRef = React.useRef(null);
     const [calibrationDistance, setCalibrationDistance] = React.useState('');
+    // 校准缩放对象：model=仅图纸 / reference=仅参考图 / both=两者都有
+    const [calibrationTarget, setCalibrationTarget] = React.useState('model');
     const [calibrationUnit, setCalibrationUnit] = React.useState('cm');
     const [calibrationError, setCalibrationError] = React.useState('');
     const [aboutOpen, setAboutOpen] = React.useState(false);
@@ -1131,6 +1135,8 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const [fileMenuOpen, setFileMenuOpen] = React.useState(false);
     const [globalMenuOpen, setGlobalMenuOpen] = React.useState(false);
     const [newProjectConfirmOpen, setNewProjectConfirmOpen] = React.useState(false);
+    // 同一个命名弹窗复用两种用途：新建项目 / 另存为新项目（副本）。
+    const [projectDialogKind, setProjectDialogKind] = React.useState('new');
     const [newProjectName, setNewProjectName] = React.useState('');
     const [newProjectPlaceholder, setNewProjectPlaceholder] = React.useState('');
     const [newProjectBusy, setNewProjectBusy] = React.useState(false);
@@ -1265,6 +1271,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const sceneRef = React.useRef(null);
     const cameraRestoredProjectRef = React.useRef(null);
     const referenceDragRef = React.useRef(null);
+    // 参考图编辑层是全屏覆盖层：右键/中键拖动与滚轮要显式转发给 scene，否则平移/缩放被吞掉。
+    const referenceLayerRef = React.useRef(null);
+    const referencePanRef = React.useRef(null);
 
     /* ---- scene + interaction lifecycle ---- */
     React.useEffect(() => {
@@ -2082,6 +2091,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const hasReferenceImage = Boolean(
       referenceImage && typeof referenceImage.dataUrl === 'string' && referenceImage.dataUrl,
     );
+    const referenceOnTop = snapshot.referenceOnTop === true;
     const referenceEdit = snapshot.referenceEdit === true;
     const referenceEditActive = view === '2d' && referenceEdit;
     const referenceMissing = view === '2d' && Boolean(referenceMeta) && referenceMeta.kind !== 'svg' && !hasReferenceImage;
@@ -2089,6 +2099,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const hasReferenceGuides =
       Object.values(snapshot.lineSegs || {}).some((seg) => seg && seg.guide === true) ||
       Object.values(snapshot.vertices || {}).some((vertex) => vertex && vertex.guide === true);
+    // 校准弹窗里「仅参考图 / 两者都有」需要存在参考层。
+    const hasReferenceLayerForCalibration =
+      hasReferenceImage || Boolean(referenceMeta) || hasReferenceGuides;
     const referenceOpacity = (() => {
       const n = Number(snapshot.referenceOpacity);
       return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 1;
@@ -2116,13 +2129,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       : typeof snapshot.selectedPartId === 'string' && snapshot.selectedPartId
         ? [snapshot.selectedPartId]
         : []
-    ).filter((id) => parts[id] && parts[id].visible !== false);
+    ).filter((id) => parts[id] && isPartVisibleInTree(parts, id));
     const selectedIdSet = new Set(selectedPartIds);
     const selectedCount = selectedPartIds.length;
     const selectionKey = selectedPartIds.join('|');
     const bindCandidateIds =
       mode === 'bindParent' && Array.isArray(snapshot.bindCandidateIds)
-        ? snapshot.bindCandidateIds.filter((id) => parts[id] && parts[id].visible !== false)
+        ? snapshot.bindCandidateIds.filter((id) => parts[id] && isPartVisibleInTree(parts, id))
         : [];
     const bindCandidateSet = new Set(bindCandidateIds);
     const isolatePartIds = Array.isArray(snapshot.isolatePartIds)
@@ -2454,28 +2467,41 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       }
     }, [view, selectedCount, selectionKey, selectedPartId, selectedAllRootsForGizmo, freeGizmoPartId, snapshotAnimating, timelinePlaying]);
 
-    /* ---- 绑定成功提示（覆盖画布/列表两种入口） ---- */
+    /* ---- 绑定成功提示（覆盖画布/列表两种入口） ----
+     * 注意：不要在状态文本变化时 clearTimeout。绑定完成后 store 会紧接着写一条
+     * 状态（如自动关闭自由移动手柄），cleanup 若把隐藏定时器清掉，提示就永远留在屏幕上。 */
     React.useEffect(() => {
       const text = typeof snapshot.status === 'string' ? snapshot.status : '';
       if (!text.includes('子零件绑定到父零件')) return undefined;
       setBindToast(text);
-      const timer = setTimeout(() => setBindToast(''), 3200);
-      return () => clearTimeout(timer);
+      if (bindToastTimerRef.current) clearTimeout(bindToastTimerRef.current);
+      bindToastTimerRef.current = setTimeout(() => {
+        bindToastTimerRef.current = null;
+        setBindToast('');
+      }, 3200);
+      return undefined;
     }, [snapshot.status]);
+    React.useEffect(
+      () => () => {
+        if (bindToastTimerRef.current) clearTimeout(bindToastTimerRef.current);
+      },
+      [],
+    );
 
-    /* ---- 参考图编辑：Esc 退出（仅该模式生效，避免影响其他快捷键） ---- */
+    /* ---- 参考图编辑：Esc 退出（校准时让 Esc 先取消校准） ---- */
     React.useEffect(() => {
-      if (!referenceEditActive) return undefined;
+      if (!referenceEditActive || mode === 'calibrate') return undefined;
       const onKeyDown = (event) => {
         if (event.key !== 'Escape') return;
         event.preventDefault();
         event.stopPropagation();
         referenceDragRef.current = null;
+        referencePanRef.current = null;
         runAction(store, () => store.actions.setReferenceEdit(false));
       };
       window.addEventListener('keydown', onKeyDown, true);
       return () => window.removeEventListener('keydown', onKeyDown, true);
-    }, [referenceEditActive]);
+    }, [referenceEditActive, mode]);
 
     // 生成零件的编辑只允许选中且可见的零件；取消选择/隐藏后退出编辑。
     React.useEffect(() => {
@@ -2484,13 +2510,15 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       const part = editSelection.partId && parts[editSelection.partId]
         ? parts[editSelection.partId]
         : (selectedPartId ? parts[selectedPartId] : null);
-      if (!part || part.visible === false || selectedPartId !== part.id) {
+      if (!part || !isPartVisibleInTree(parts, part.id) || selectedPartId !== part.id) {
         runAction(store, () => store.actions.setMode('select'));
       }
     }, [mode, editSelection, parts, selectedPartId]);
 
     const partCount = partOrder.length;
     const isEmpty = partCount === 0;
+    // 导入了参考图 / SVG 参考线后，画布已经有内容可看，不再显示「导入 SVG…」空提示。
+    const canvasEmptyHint = isEmpty && !referenceMeta && !hasReferenceGuides;
     const isDrawing = mode === 'draw';
     const drawToolActive = mode === 'draw' || mode === 'selectPoints' || mode === 'erase' || mode === 'edit';
     const activeDrawSubTool = mode === 'edit' ? 'partEdit' : mode === 'erase' ? 'erase' : mode === 'selectPoints' ? 'pick' : 'free';
@@ -2585,7 +2613,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           parentId,
           childId: id,
           depth,
-          visible: part.visible !== false,
+          visible: isPartVisibleInTree(parts, id),
           selected: selectedIdSet.has(id) && (!parentId || selectedIdSet.has(parentId)),
         });
       }
@@ -2602,7 +2630,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
 
     const handleSelectHinge = (parentId, childId) => {
       const ids = [parentId, childId]
-        .filter((id) => typeof id === 'string' && parts[id] && parts[id].visible !== false);
+        .filter((id) => typeof id === 'string' && parts[id] && isPartVisibleInTree(parts, id));
       if (ids.length === 0) return;
       runAction(store, () => store.actions.selectParts(ids, childId));
       setPanel('parts');
@@ -2627,6 +2655,16 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         setStatus(text);
         runAction(store, () => store.actions.setToast(text));
       } catch { /* ignore */ }
+    }, []);
+    // 「另存为新项目」会刷新页面切到副本：用 sessionStorage 把新名字带过来提示一次。
+    React.useEffect(() => {
+      let name = null;
+      try { name = sessionStorage.getItem('paper-fold-project-saveas'); } catch { name = null; }
+      if (!name) return;
+      try { sessionStorage.removeItem('paper-fold-project-saveas'); } catch { /* ignore */ }
+      const text = translate('file.saveAsDone', { name });
+      setStatus(text);
+      runAction(store, () => store.actions.setToast(text));
     }, []);
     const selectPart = (partId) => runAction(store, () => store.actions.selectPart(partId));
 
@@ -2684,6 +2722,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       }
       if (nextView === '3d' && referenceEdit) {
         referenceDragRef.current = null;
+        referencePanRef.current = null;
         runAction(store, () => store.actions.setReferenceEdit(false));
       }
       if (nextView === '3d' && panel === 'reference') setPanel('parts');
@@ -2720,6 +2759,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       setTimelineSelectedKey(null);
       if (nextWorkspace !== 'drawing' && referenceEdit) {
         referenceDragRef.current = null;
+        referencePanRef.current = null;
         runAction(store, () => store.actions.setReferenceEdit(false));
       }
       if (nextWorkspace === 'drawing' && mode === 'calibrate') {
@@ -2827,6 +2867,70 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       setDeleteConfirmOpen(false);
       runAction(store, () => store.actions.deleteSelectedParts());
     };
+
+    /* ---- 零件右键菜单：画布与左栏共用 ---- */
+    const closePartMenu = () => setPartMenu((prev) => (prev ? null : prev));
+    const openPartMenuAt = (event, partId) => {
+      if (!partId || !parts[partId] || isAnimationMode) return false;
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      if (typeof event.stopPropagation === 'function') event.stopPropagation();
+      const width = 208;
+      const height = 96;
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+      const x = Math.max(8, Math.min(event.clientX, vw - width - 8));
+      const y = Math.max(8, Math.min(event.clientY, vh - height - 8));
+      setPartMenu({ x, y, partId });
+      return true;
+    };
+    const handleCanvasContextMenu = (event) => {
+      const scene = sceneRef.current;
+      const snapshot = store.get() || {};
+      // 绘图/编辑/选点等工具下右键另有含义（删点、取消），不抢这些手势。
+      if (snapshot.mode && snapshot.mode !== 'select') return;
+      if (!scene || typeof scene.pick !== 'function') return;
+      // 只认画布本身：右键浮层按钮/提示时不要弹出零件菜单。
+      if (scene.canvas && event.target && event.target !== scene.canvas) return;
+      const hit = scene.pick(event);
+      const partId = hit && typeof hit.partId === 'string' ? hit.partId : null;
+      if (!partId) return;
+      openPartMenuAt(event, partId);
+    };
+    const handleTreeRowContextMenu = (event, partId) => {
+      if (!parts[partId] || !isPartVisibleInTree(parts, partId)) return;
+      openPartMenuAt(event, partId);
+    };
+    const handlePartMenuDelete = () => {
+      const partId = partMenu ? partMenu.partId : null;
+      setPartMenu(null);
+      if (!partId || !parts[partId]) return;
+      runAction(store, () => store.actions.selectPart(partId));
+      runAction(store, () => store.actions.deleteSelectedParts());
+    };
+    React.useEffect(() => {
+      if (!partMenu) return undefined;
+      const onPointerDown = (event) => {
+        if (partMenuRef.current && partMenuRef.current.contains(event.target)) return;
+        setPartMenu(null);
+      };
+      const onKeyDown = (event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        setPartMenu(null);
+      };
+      const onScroll = () => setPartMenu(null);
+      window.addEventListener('pointerdown', onPointerDown, true);
+      window.addEventListener('keydown', onKeyDown, true);
+      window.addEventListener('scroll', onScroll, true);
+      window.addEventListener('resize', onScroll);
+      return () => {
+        window.removeEventListener('pointerdown', onPointerDown, true);
+        window.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('scroll', onScroll, true);
+        window.removeEventListener('resize', onScroll);
+      };
+    }, [partMenu]);
 
     /** 打散：零件删除、多边形转回草图，并进入画草图流程（新零件需重新绑定）。 */
     const handleExplodeSelected = () => {
@@ -3060,13 +3164,41 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
 
     const handleRequestNewProject = () => {
       setFileMenuOpen(false);
+      setProjectDialogKind('new');
       setNewProjectName('');
       setNewProjectPlaceholder(singleProjectMode ? (projectName || defaultProjectName()) : defaultProjectName());
       setNewProjectConfirmOpen(true);
     };
 
+    /** 后端版：复制当前项目并另存为新项目，成功后刷新切到副本。 */
+    const handleRequestSaveAsProject = () => {
+      if (singleProjectMode) return;
+      setFileMenuOpen(false);
+      const base = projectName || defaultProjectName();
+      setProjectDialogKind('saveAs');
+      setNewProjectName(base + ' 副本');
+      setNewProjectPlaceholder(base + ' 副本');
+      setNewProjectConfirmOpen(true);
+    };
+
+    const uniqueProjectCopyName = async (base) => {
+      const wanted = String(base || '').trim() || defaultProjectName() + ' 副本';
+      let names = new Set();
+      try {
+        const list = await listStorageProjects();
+        names = new Set(list.map((item) => String(item.name || '')));
+      } catch {
+        names = new Set();
+      }
+      if (!names.has(wanted)) return wanted;
+      let candidate = wanted + ' (副本)';
+      for (let i = 2; names.has(candidate); i += 1) candidate = wanted + ' (副本 ' + i + ')';
+      return candidate;
+    };
+
     const handleCancelNewProject = () => {
       setNewProjectConfirmOpen(false);
+      setProjectDialogKind('new');
     };
 
     const handleStartRenameProject = () => {
@@ -3104,6 +3236,27 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
 
     const handleConfirmNewProject = async () => {
       if (newProjectBusy) return;
+      if (!singleProjectMode && projectDialogKind === 'saveAs') {
+        setNewProjectBusy(true);
+        try {
+          const raw = newProjectName.trim() || newProjectPlaceholder || (projectName || defaultProjectName()) + ' 副本';
+          const name = await uniqueProjectCopyName(raw);
+          const result = await store.actions.duplicateProjectAs(name);
+          if (!result || result.ok !== true) {
+            setStatus(translate('file.saveAsFailed', { error: (result && result.error) || '未知错误' }));
+            return;
+          }
+          setNewProjectConfirmOpen(false);
+          setProjectDialogKind('new');
+          try { sessionStorage.setItem('paper-fold-project-saveas', name); } catch { /* ignore */ }
+          setStatus(translate('file.saveAsDone', { name }));
+          // 新建的副本已是活动项目，刷新后 bootstrap 会加载它。
+          window.location.reload();
+        } finally {
+          setNewProjectBusy(false);
+        }
+        return;
+      }
       const name = newProjectName.trim() || newProjectPlaceholder || defaultProjectName();
       if (singleProjectMode) {
         // 静态版只有一个项目：新建=重置当前项目，不创建第二个项目。
@@ -3257,11 +3410,10 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     };
 
     const handleToggleTimelineGroupVisible = (rootId) => {
-      if (!rootId) return;
-      const ids = groupPartIds(parts, rootId);
-      if (ids.length === 0) return;
-      const allVisible = ids.every((id) => !!parts[id] && parts[id].visible !== false);
-      runAction(store, () => store.actions.setGroupVisible(rootId, !allVisible));
+      if (!rootId || !parts[rootId]) return;
+      // 组眼睛只切根零件本身；子孙可见性由「祖先隐藏 → 子树不可见」继承。
+      const rootVisible = parts[rootId].visible !== false;
+      runAction(store, () => store.actions.setGroupVisible(rootId, !rootVisible));
     };
 
     const handleToggleWorldCenter = () => {
@@ -3538,7 +3690,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       let bestVertexDist = maxDist;
       const seen = new Set();
       for (const part of Object.values(parts || {})) {
-        if (!part || part.visible === false) continue;
+        if (!part || !isPartVisibleInTree(parts, part.id)) continue;
         for (const edgeId of Array.isArray(part.edgeIds) ? part.edgeIds : []) {
           const seg = lineSegs[edgeId];
           if (!seg) continue;
@@ -3572,7 +3724,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       let bestEdge = null;
       let bestEdgeDist = maxDist;
       for (const part of Object.values(parts || {})) {
-        if (!part || part.visible === false) continue;
+        if (!part || !isPartVisibleInTree(parts, part.id)) continue;
         for (const edgeId of Array.isArray(part.edgeIds) ? part.edgeIds : []) {
           const seg = lineSegs[edgeId];
           const va = seg && vertices[seg.a];
@@ -3801,6 +3953,8 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         return;
       }
       if (view !== '2d') return;
+      // 默认「两者都有」；没有参考层时退回「仅图纸」。
+      setCalibrationTarget(hasReferenceLayerForCalibration ? 'both' : 'model');
       runAction(store, () => store.actions.startCalibration());
     };
 
@@ -3843,12 +3997,15 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         if (key === 'c') {
           event.preventDefault();
           if (mode === 'calibrate') runAction(store, () => store.actions.cancelCalibration());
-          else runAction(store, () => store.actions.startCalibration());
+          else {
+            setCalibrationTarget(hasReferenceLayerForCalibration ? 'both' : 'model');
+            runAction(store, () => store.actions.startCalibration());
+          }
         }
       };
       window.addEventListener('keydown', onKeyDown);
       return () => window.removeEventListener('keydown', onKeyDown);
-    }, [view, workspace, mode]);
+    }, [view, workspace, mode, hasReferenceLayerForCalibration]);
 
     const handleCalibrationConfirm = () => {
       const value = Number(calibrationDistance);
@@ -3856,7 +4013,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         setCalibrationError(translate('calibration.invalid'));
         return;
       }
-      const result = runAction(store, () => store.actions.applyCalibration(value, calibrationUnit));
+      const result = runAction(store, () =>
+        store.actions.applyCalibration(value, calibrationUnit, calibrationTarget),
+      );
       if (!result || !result.ok) {
         const code = result && result.error ? result.error : 'bad-distance';
         setCalibrationError(translate('calibration.error.' + code) || translate('calibration.invalid'));
@@ -3864,6 +4023,11 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       }
       setCalibrationDistance('');
       setCalibrationError('');
+      if (result.target === 'reference') {
+        // 只缩放参考图层：贴图坐标框和模型取景都不该动。
+        setStatus(translate('calibration.referenceDone', { value: Number(result.factor).toFixed(4) }));
+        return;
+      }
       // 贴图坐标框也按同一比例缩放（锚点 = 世界原点），否则贴图 UV 会与缩放后的
       // 零件错位；贴图自身的 transform 已由 store 的 scaleModel 同步缩放。
       const factor = Number(result.factor);
@@ -4663,7 +4827,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
 
     const exitAlign = () => {
       setAlignActive(false);
-      setPanel('parts');
       if (alignAnimatingRef.current) return;
       clearAlignFaces();
     };
@@ -4937,7 +5100,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     /** 左栏行点击：多选/单选、绑定候选（合法父件直接绑定）、隐藏零件不可点。 */
     const handleTreeRowActivate = (partId) => {
       const part = parts[partId];
-      if (!part || part.visible === false) return;
+      if (!part || !isPartVisibleInTree(parts, partId)) return;
       if (mode === 'bindParent') {
         if (!bindCandidateSet.has(partId)) return;
         runAction(store, () => store.actions.bindSelectionTo(partId));
@@ -4949,6 +5112,10 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     };
 
     /* ---- 参考图面板（panel='reference'） ---- */
+    const handleReferenceOnTop = (next) => {
+      runAction(store, () => store.actions.setReferenceOnTop(next));
+    };
+
     const handleToggleReferenceVisible = () => {
       runAction(store, () => store.actions.setReferenceVisible(!referenceVisible));
     };
@@ -5012,6 +5179,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       }
       if (referenceEditActive) {
         referenceDragRef.current = null;
+        referencePanRef.current = null;
         runAction(store, () => store.actions.setReferenceEdit(false));
         setPanel('parts');
         return;
@@ -5021,6 +5189,10 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       runAction(store, () => store.actions.setReferenceEdit(true));
       setPanel('reference');
       setStatus(translate('reference.editHint'));
+    };
+
+    const handleOptimizeGuides = () => {
+      runAction(store, () => store.actions.optimizeGuideLayer());
     };
 
     const handleReferenceTransform = (transform) => {
@@ -5033,7 +5205,22 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     };
 
     const handleReferencePointerDown = (event) => {
-      if (event.button !== undefined && event.button !== 0) return;
+      const button = event.button === undefined ? 0 : event.button;
+      // 右键 / 中键：不拖参考图，改为平移画布（覆盖层会挡住 scene 的 canvas 事件）。
+      if (button === 2 || button === 1) {
+        referencePanRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+        try {
+          if (event.currentTarget && typeof event.currentTarget.setPointerCapture === 'function') {
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }
+        } catch {
+          /* pointer capture is an optimisation only */
+        }
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        if (typeof event.stopPropagation === 'function') event.stopPropagation();
+        return;
+      }
+      if (button !== 0) return;
       const point = referencePlanePoint(event);
       if (!point) return;
       referenceDragRef.current = { pointerId: event.pointerId, last: point };
@@ -5049,6 +5236,20 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     };
 
     const handleReferencePointerMove = (event) => {
+      const pan = referencePanRef.current;
+      if (pan) {
+        if (pan.pointerId !== undefined && event.pointerId !== pan.pointerId) return;
+        const dx = event.clientX - pan.x;
+        const dy = event.clientY - pan.y;
+        pan.x = event.clientX;
+        pan.y = event.clientY;
+        if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+        if (dx === 0 && dy === 0) return;
+        const scene = sceneRef.current;
+        if (scene && typeof scene.panViewByPixels === 'function') scene.panViewByPixels(dx, dy);
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        return;
+      }
       const drag = referenceDragRef.current;
       if (!drag) return;
       if (drag.pointerId !== undefined && event.pointerId !== drag.pointerId) return;
@@ -5063,12 +5264,15 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     };
 
     const handleReferencePointerEnd = (event) => {
+      const pan = referencePanRef.current;
       const drag = referenceDragRef.current;
+      referencePanRef.current = null;
       referenceDragRef.current = null;
-      if (!drag) return;
+      const pointerId = pan ? pan.pointerId : drag ? drag.pointerId : undefined;
+      if (!pan && !drag) return;
       try {
-        if (event.currentTarget && typeof event.currentTarget.releasePointerCapture === 'function' && drag.pointerId !== undefined) {
-          event.currentTarget.releasePointerCapture(drag.pointerId);
+        if (event.currentTarget && typeof event.currentTarget.releasePointerCapture === 'function' && pointerId !== undefined) {
+          event.currentTarget.releasePointerCapture(pointerId);
         }
       } catch {
         /* already released */
@@ -5131,6 +5335,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               { type: 'button', role: 'menuitem', onClick: () => handleFileMenuAction(handleRequestNewProject) },
               translate(singleProjectMode ? 'file.resetCurrent' : 'tool.new'),
             ),
+            !singleProjectMode
+              ? h(
+                  'button',
+                  { type: 'button', role: 'menuitem', onClick: () => handleFileMenuAction(handleRequestSaveAsProject) },
+                  translate('file.saveAs'),
+                )
+              : null,
             h(
               'button',
               { type: 'button', role: 'menuitem', onClick: () => handleFileMenuAction(handleSave) },
@@ -5366,7 +5577,10 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     /* ---- left part tree ---- */
     const treeNodes = treeRows.map(({ id, depth, hasChildren, collapsed }) => {
       const part = parts[id] || {};
-      const visible = part.visible !== false;
+      // 眼睛仍表示「自己的开关」；inheritedHidden = 自己被关掉之外，祖先也被关掉。
+      const ownVisible = part.visible !== false;
+      const visible = isPartVisibleInTree(parts, id);
+      const inheritedHidden = ownVisible && !visible;
       const selected = selectedIdSet.has(id);
       const isolated = isolateIdSet.has(id);
       const dimmed = isolatePartIds.length > 0 && !isolated;
@@ -5380,7 +5594,8 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         nameOf(id) +
         ' \u00b7 ' +
         (hingeOn ? translate('tree.hingeOn') : translate('tree.hingeOff')) +
-        (visible ? '' : ' \u00b7 ' + translate('tree.hidden')) +
+        (ownVisible ? '' : ' \u00b7 ' + translate('tree.hidden')) +
+        (inheritedHidden ? ' \u00b7 ' + translate('tree.inheritedHidden') : '') +
         (bindDisabled ? ' \u00b7 ' + translate('bind.disabledRow') : '');
 
       return h(
@@ -5396,12 +5611,14 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             'pfd-tree-item' +
             (selected ? ' pfd-tree-item--active' : '') +
             (dimmed ? ' pfd-tree-item--dim' : '') +
-            (visible ? '' : ' pfd-tree-item--hidden') +
+            (ownVisible ? '' : ' pfd-tree-item--hidden') +
+            (inheritedHidden ? ' pfd-tree-item--inherited-hidden' : '') +
             (bindDisabled ? ' pfd-tree-item--bind-disabled' : '') +
             (hasChildren ? ' pfd-tree-item--root' : ''),
           style: { paddingLeft: 4 + depth * 14 },
           title: rowTitle,
           onClick: visible ? () => handleTreeRowActivate(id) : undefined,
+          onContextMenu: visible ? (event) => handleTreeRowContextMenu(event, id) : undefined,
           onKeyDown: (event) => {
             if (event.target !== event.currentTarget) return;
             if (!visible) return;
@@ -5441,10 +5658,11 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           {
             key: 'eye',
             type: 'button',
-            className: 'pfd-eye-btn' + (visible ? '' : ' pfd-eye-btn--off'),
-            title: visible ? translate('tree.hide') : translate('tree.show'),
-            'aria-label': visible ? translate('tree.hide') : translate('tree.show'),
-            'aria-pressed': visible ? 'true' : 'false',
+            className: 'pfd-eye-btn' + (ownVisible ? '' : ' pfd-eye-btn--off'),
+            title: (ownVisible ? translate('tree.hide') : translate('tree.show')) +
+              (inheritedHidden ? ' · ' + translate('tree.inheritedHidden') : ''),
+            'aria-label': ownVisible ? translate('tree.hide') : translate('tree.show'),
+            'aria-pressed': ownVisible ? 'true' : 'false',
             onClick: (event) => {
               event.stopPropagation();
               handleTogglePartVisible(id);
@@ -5455,7 +5673,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               }
             },
           },
-          h(EyeIcon, { open: visible }),
+          h(EyeIcon, { open: ownVisible }),
         ),
         h('span', { className: 'pfd-tree-name' }, nameOf(id)),
         hasChildren
@@ -5501,7 +5719,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                   (row.visible ? '' : ' pfd-hinge-row--hidden'),
                 style: { paddingLeft: 7 + row.depth * 12 },
                 title: row.edgeId + ' · ' + nameOf(row.parentId) + '-' + nameOf(row.childId),
-                disabled: !row.visible && !(row.parentId && parts[row.parentId] && parts[row.parentId].visible !== false),
+                disabled: !row.visible,
                 onClick: () => handleSelectHinge(row.parentId, row.childId),
               },
               h('span', { className: 'pfd-hinge-id' }, row.edgeId),
@@ -5651,6 +5869,20 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       return () => layer.removeEventListener('wheel', onWheel);
     }, [textureLayerActive]);
 
+    // 参考图编辑层的滚轮缩放：覆盖层挡住 canvas，同样改用非 passive 原生监听。
+    React.useEffect(() => {
+      const layer = referenceLayerRef.current;
+      if (!layer) return undefined;
+      const onWheel = (event) => {
+        const scene = sceneRef.current;
+        if (!scene || typeof scene.zoomAt !== 'function') return;
+        const changed = scene.zoomAt(event.clientX, event.clientY, event.deltaY, event.deltaMode);
+        if (changed) event.preventDefault();
+      };
+      layer.addEventListener('wheel', onWheel, { passive: false });
+      return () => layer.removeEventListener('wheel', onWheel);
+    }, [referenceEditActive]);
+
     /* ---- 2D vertical tool rail ---- */
     const toolRail = workspace === 'drawing'
       ? h(
@@ -5712,7 +5944,11 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     /* ---- canvas ---- */
     const canvas = h(
       'div',
-      { className: 'pfd-canvas' + (faceAlignActive ? ' pfd-canvas--face-align' : ''), ref: containerRef },
+      {
+        className: 'pfd-canvas' + (faceAlignActive ? ' pfd-canvas--face-align' : ''),
+        ref: containerRef,
+        onContextMenu: handleCanvasContextMenu,
+      },
       toolRail,
       leftPanelCollapsed
         ? h(
@@ -5975,8 +6211,11 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         ? h(
             'div',
             {
-              className: 'pfd-reference-layer',
+              ref: referenceLayerRef,
+              // 校准时让点击穿过覆盖层落到画布上取两点（此时不拖动参考图）。
+              className: 'pfd-reference-layer' + (mode === 'calibrate' ? ' pfd-reference-layer--passive' : ''),
               'aria-label': translate('reference.dragHint'),
+              onContextMenu: (event) => event.preventDefault(),
               onPointerDown: handleReferencePointerDown,
               onPointerMove: handleReferencePointerMove,
               onPointerUp: handleReferencePointerEnd,
@@ -6036,14 +6275,17 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         h(
           'span',
           { className: 'pfd-legend-item' },
-          h('span', { className: 'pfd-swatch pfd-swatch--outline' }),
+          h('span', {
+            className: 'pfd-swatch pfd-swatch--outline',
+            style: { background: uiColors.selection },
+          }),
           translate('legend.outline'),
         ),
       ),
       isDrawing && !referenceEditActive
         ? h('div', { className: 'pfd-hint' }, translate('draw.hint'))
         : null,
-      isEmpty && !sceneError
+      canvasEmptyHint && !sceneError
         ? h(
             'div',
             { className: 'pfd-overlay' },
@@ -6108,8 +6350,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                   exitAlign();
                   return;
                 }
+                // 对齐选项就地展开在「操作」区块内，不再跳到单独的「对齐」区块。
                 setAlignActive(true);
-                setPanel('align');
+                setPanel('parts');
               },
             })
           : null,
@@ -6135,7 +6378,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             null,
             h(
               'div',
-              { className: 'pfd-actions pfd-actions--separate' },
+              { className: 'pfd-actions pfd-actions--separate pfd-actions--end' },
               h(ToolButton, {
                 key: 'delete-selected',
                 className: 'pfd-btn--delete',
@@ -6174,12 +6417,16 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             h('div', { className: 'pfd-note' }, translate('props.deleteHint')),
           )
         : null;
+      // 对齐选项跟着「操作」区块走：点「对齐」后按钮变「退出对齐」，选项就在它下面。
+      const alignInline = alignActive && alignAvailable
+        ? h('div', { className: 'pfd-align-inline' }, renderAlignInline())
+        : null;
       const actionSection = (actionButtons.length > 0 || deleteControl)
         ? h(
             'div',
             { className: 'pfd-section pfd-part-actions' },
             h('div', { className: 'pfd-section-title' }, translate('props.actions')),
-            h('div', { className: 'pfd-actions' }, actionButtons),
+            actionButtons.length > 0 ? h('div', { className: 'pfd-actions' }, actionButtons) : null,
             deleteControl,
             workspace === 'free'
               ? h(
@@ -6190,6 +6437,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                     : translate('props.invertAllHint'),
                 )
               : null,
+            alignInline,
           )
         : null;
       if (selParts.length === 0) {
@@ -6291,38 +6539,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           'div',
           { className: 'pfd-section' },
           h('div', { className: 'pfd-section-title' }, translate('props.summary')),
-          multi
-            ? [
-                renderKv('summary-vertices', translate('props.vertexCount'), String(summaryVertexIds.size)),
-                renderKv('summary-segments', translate('props.edgeCount'), String(summarySegIds.size)),
-                renderKv('summary-avoided', translate('props.avoidedCount'), String(selectionAvoidedCount)),
-              ]
-            : [
-                renderKv('summary-rings', translate('props.rings'), String(rings.length)),
-                renderKv(
-                  'summary-edges',
-                  translate('props.edges'),
-                  String(Array.isArray(singlePart.edgeIds) ? singlePart.edgeIds.length : 0),
-                ),
-                renderKv(
-                  'summary-children',
-                  translate('props.children'),
-                  childIds.length > 0 ? childIds.map(nameOf).join(', ') : translate('common.none'),
-                ),
-                renderKv(
-                  'summary-parent',
-                  translate('props.parent'),
-                  parentId ? nameOf(parentId) : translate('common.none'),
-                ),
-                renderKv(
-                  'summary-avoided',
-                  translate('props.avoidance'),
-                  avoidedParts[selectedPartIds[0]]
-                    ? translate('props.avoided', { value: avoidanceAxisOffset(singlePart, globalThickness, globalStep).toFixed(2) })
-                    : translate('props.notAvoided'),
-                  avoidedParts[selectedPartIds[0]] ? 'pfd-avoided-on' : 'pfd-avoided-off',
-                ),
-              ],
           isAnimationMode
             ? null
             : renderSliderBlock(
@@ -6339,6 +6555,48 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                 },
               ),
           isAnimationMode ? null : h('div', { className: 'pfd-note' }, translate('props.opacityHint')),
+          // 顶点/边/子件/父件/避让是初期调试信息，默认折叠，需要时再展开。
+          h(
+            'details',
+            { className: 'pfd-detail' },
+            h('summary', { className: 'pfd-detail-summary' }, translate('props.summaryDetail')),
+            h(
+              'div',
+              { className: 'pfd-detail-body' },
+              multi
+                ? [
+                    renderKv('summary-vertices', translate('props.vertexCount'), String(summaryVertexIds.size)),
+                    renderKv('summary-segments', translate('props.edgeCount'), String(summarySegIds.size)),
+                    renderKv('summary-avoided', translate('props.avoidedCount'), String(selectionAvoidedCount)),
+                  ]
+                : [
+                    renderKv('summary-rings', translate('props.rings'), String(rings.length)),
+                    renderKv(
+                      'summary-edges',
+                      translate('props.edges'),
+                      String(Array.isArray(singlePart.edgeIds) ? singlePart.edgeIds.length : 0),
+                    ),
+                    renderKv(
+                      'summary-children',
+                      translate('props.children'),
+                      childIds.length > 0 ? childIds.map(nameOf).join(', ') : translate('common.none'),
+                    ),
+                    renderKv(
+                      'summary-parent',
+                      translate('props.parent'),
+                      parentId ? nameOf(parentId) : translate('common.none'),
+                    ),
+                    renderKv(
+                      'summary-avoided',
+                      translate('props.avoidance'),
+                      avoidedParts[selectedPartIds[0]]
+                        ? translate('props.avoided', { value: avoidanceAxisOffset(singlePart, globalThickness, globalStep).toFixed(2) })
+                        : translate('props.notAvoided'),
+                      avoidedParts[selectedPartIds[0]] ? 'pfd-avoided-on' : 'pfd-avoided-off',
+                    ),
+                  ],
+            ),
+          ),
         ),
         view === '3d' && selectedPartIds.some((id) => parts[id] && !isFreePart(parts[id]))
           ? h(
@@ -6753,6 +7011,24 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         h(
           'div',
           { className: 'pfd-section' },
+          h('div', { className: 'pfd-section-title' }, translate('color.selection')),
+          h(
+            'div',
+            { className: 'pfd-color-list' },
+            h(ColorEditor, {
+              key: 'selection',
+              face: 'selection',
+              label: translate('color.selectionLabel'),
+              value: uiColors.selection,
+              onChange: (hex) => handleUiColor('selection', hex),
+              t: translate,
+            }),
+          ),
+          h('div', { className: 'pfd-note' }, translate('color.selectionHint')),
+        ),
+        h(
+          'div',
+          { className: 'pfd-section' },
           h('div', { className: 'pfd-section-title' }, translate('props.fold')),
           renderSliderBlock(
             'global-step',
@@ -6940,58 +7216,63 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             : hasReferenceGuides
               ? renderKv('ref-type', translate('reference.file'), translate('reference.svgType'))
               : null,
-          h(
-            'div',
-            { className: 'pfd-empty-panel' },
-            svgReference
-              ? translate('reference.svgReady')
-              : referenceMeta
-                ? translate('reference.missing', { name: referenceMeta.name })
-                : translate('reference.empty'),
-          ),
+          svgReference
+            ? null
+            : h(
+                'div',
+                { className: 'pfd-empty-panel' },
+                referenceMeta
+                  ? translate('reference.missing', { name: referenceMeta.name })
+                  : translate('reference.empty'),
+              ),
           referenceMeta || hasReferenceGuides
             ? h(
                 'div',
-                { className: 'pfd-section' },
-                h('div', { className: 'pfd-section-title' }, translate('reference.display')),
-                h(
-                  'div',
-                  { className: 'pfd-actions' },
-                  h(ToolButton, {
-                    key: 'ref-visible',
-                    label: referenceVisible ? translate('reference.hide') : translate('reference.show'),
-                    onClick: handleToggleReferenceVisible,
-                    active: referenceVisible,
-                  }),
-                ),
+                { className: 'pfd-reference-switches' },
+                h(Switch, {
+                  checked: !referenceVisible,
+                  onChange: () => handleToggleReferenceVisible(),
+                  label: translate('reference.hideToggle'),
+                }),
+                h(Switch, {
+                  checked: referenceOnTop,
+                  onChange: handleReferenceOnTop,
+                  label: translate('reference.onTop'),
+                  title: translate('reference.onTopHint'),
+                }),
               )
             : null,
           h(
             'div',
-            { className: 'pfd-section' },
-            h('div', { className: 'pfd-section-title' }, translate('reference.actions')),
-            h(
-              'div',
-              { className: 'pfd-actions' },
-              h(ToolButton, {
-                key: 'upload-reference',
-                label: translate('reference.upload'),
-                onClick: handleReferenceUpload,
-              }),
-              referenceMeta || hasReferenceGuides
-                ? h(ToolButton, {
-                    key: 'clear-reference',
-                    label: svgReference ? translate('reference.clearSvg') : translate('reference.clearAll'),
-                    onClick: handleClearReference,
-                    danger: true,
-                  })
-                : null,
-            ),
-            h(
-              'div',
-              { className: 'pfd-note' },
-              svgReference ? translate('reference.svgHint') : translate('reference.panelHint'),
-            ),
+            { className: 'pfd-actions' },
+            h(ToolButton, {
+              key: 'upload-reference',
+              label: referenceMeta || hasReferenceGuides
+                ? translate('reference.upload')
+                : translate('reference.uploadFirst'),
+              onClick: handleReferenceUpload,
+            }),
+            hasReferenceGuides
+              ? h(ToolButton, {
+                  key: 'optimize-reference',
+                  label: translate('reference.optimize'),
+                  title: translate('reference.optimizeHint'),
+                  onClick: handleOptimizeGuides,
+                })
+              : null,
+            referenceMeta || hasReferenceGuides
+              ? h(ToolButton, {
+                  key: 'clear-reference',
+                  label: svgReference ? translate('reference.clearSvg') : translate('reference.clearAll'),
+                  onClick: handleClearReference,
+                  danger: true,
+                })
+              : null,
+          ),
+          h(
+            'div',
+            { className: 'pfd-note' },
+            svgReference ? translate('reference.svgHint') : translate('reference.panelHint'),
           ),
         );
       }
@@ -7010,31 +7291,31 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           : null,
         h(
           'div',
-          { className: 'pfd-section' },
-          h('div', { className: 'pfd-section-title' }, translate('reference.display')),
-          h(
-            'div',
-            { className: 'pfd-actions' },
-            h(ToolButton, {
-              key: 'ref-visible',
-              label: referenceVisible ? translate('reference.hide') : translate('reference.show'),
-              onClick: handleToggleReferenceVisible,
-              active: referenceVisible,
-            }),
-          ),
-          renderSliderBlock(
-            'ref-opacity',
-            translate('reference.opacity'),
-            Math.round(referenceOpacity * 100) + '%',
-            {
-              min: 0,
-              max: 1,
-              step: 0.01,
-              value: referenceOpacity,
-              onChange: (event) => handleReferenceOpacity(event.target.value),
-              'aria-label': translate('reference.opacity'),
-            },
-          ),
+          { className: 'pfd-reference-switches' },
+          h(Switch, {
+            checked: !referenceVisible,
+            onChange: () => handleToggleReferenceVisible(),
+            label: translate('reference.hideToggle'),
+          }),
+          h(Switch, {
+            checked: referenceOnTop,
+            onChange: handleReferenceOnTop,
+            label: translate('reference.onTop'),
+            title: translate('reference.onTopHint'),
+          }),
+        ),
+        renderSliderBlock(
+          'ref-opacity',
+          translate('reference.opacity'),
+          Math.round(referenceOpacity * 100) + '%',
+          {
+            min: 0,
+            max: 1,
+            step: 0.01,
+            value: referenceOpacity,
+            onChange: (event) => handleReferenceOpacity(event.target.value),
+            'aria-label': translate('reference.opacity'),
+          },
         ),
         h(
           'div',
@@ -7149,25 +7430,20 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         ),
         h(
           'div',
-          { className: 'pfd-section' },
-          h('div', { className: 'pfd-section-title' }, translate('reference.actions')),
-          h(
-            'div',
-            { className: 'pfd-actions' },
-            h(ToolButton, {
-              key: 'ref-upload',
-              label: translate('reference.upload'),
-              onClick: handleReferenceUpload,
-            }),
-            h(ToolButton, {
-              key: 'ref-clear',
-              label: translate('reference.clearAll'),
-              onClick: handleClearReference,
-              danger: true,
-            }),
-          ),
-          h('div', { className: 'pfd-note' }, translate('reference.panelHint')),
+          { className: 'pfd-actions' },
+          h(ToolButton, {
+            key: 'ref-upload',
+            label: translate('reference.upload'),
+            onClick: handleReferenceUpload,
+          }),
+          h(ToolButton, {
+            key: 'ref-clear',
+            label: translate('reference.clearAll'),
+            onClick: handleClearReference,
+            danger: true,
+          }),
         ),
+        h('div', { className: 'pfd-note' }, translate('reference.panelHint')),
       );
     };
 
@@ -7552,10 +7828,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                   const track = row.track;
                   const trackId = track ? track.id : `root:${row.rootId}`;
                   const collapsed = timelineCollapsedGroups.has(trackId);
-                  const groupIds = groupPartIds(parts, row.rootId);
-                  const groupVisible = groupIds.length > 0 && groupIds.every(
-                    (id) => !!parts[id] && parts[id].visible !== false,
-                  );
+                  const groupVisible = !!parts[row.rootId] && parts[row.rootId].visible !== false;
                   const groupRow = h(
                     'div',
                     {
@@ -7939,7 +8212,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       );
     };
 
-    const renderAlignPanel = () => {
+    // 对齐选项紧跟「操作」区块里的「退出对齐」按钮：对齐是一个动作状态，
+    // 不单独占一个区块，避免「操作里退出对齐」和「对齐区块里再退一次」的重复入口。
+    const renderAlignInline = () => {
       const first = alignFirstFace;
       const second = alignSecondFace;
       const movingRootCount = first
@@ -7949,61 +8224,55 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           ]).size
         : 0;
       const hasChildSelected = selectedPartIds.some((id) => !!(parts[id] && parts[id].parentId));
-      if (!first) {
-        return h(
-          'div',
-          { className: 'pfd-props pfd-align-panel' },
-          h(
-            'div',
-            { className: 'pfd-section' },
-            h('div', { className: 'pfd-section-title' }, translate('align.pickFirst')),
-            h('div', { className: 'pfd-note' }, translate('align.pickFirstHint')),
-            h('div', { className: 'pfd-note' }, translate('align.hint')),
-          ),
-        );
-      }
-      return h(
+      const head = h(
         'div',
-        { className: 'pfd-props pfd-align-panel' },
+        { key: 'align-head', className: 'pfd-subsection-label' },
+        translate('align.title'),
+      );
+      if (!first) {
+        return [
+          head,
+          h('div', { key: 'align-pick-hint', className: 'pfd-note' }, translate('align.pickFirstHint')),
+          h('div', { key: 'align-pick-scope', className: 'pfd-note' }, translate('align.hint')),
+        ];
+      }
+      return [
+        head,
         h(
           'div',
-          { className: 'pfd-section' },
-          h('div', { className: 'pfd-section-title' }, translate('align.firstFace')),
-          h(
-            'div',
-            { className: 'pfd-align-selected' },
-            h('span', { className: 'pfd-align-selected-face' }, alignFaceLabel(first.face)),
-            h('span', { className: 'pfd-align-selected-name' }, nameOf(first.partId)),
-          ),
-          h('div', { className: 'pfd-note' }, translate('align.pickSecond')),
-          second
-            ? h(
-                'div',
-                { className: 'pfd-note' },
-                translate('align.secondFace') + '：' + nameOf(second.partId) + ' · ' + alignFaceLabel(second.face),
-              )
-            : null,
-          movingRootCount > 1
-            ? h('div', { className: 'pfd-note' }, translate('align.combo', { count: movingRootCount }))
-            : null,
-          hasChildSelected
-            ? h('div', { className: 'pfd-note' }, translate('align.childSelected'))
-            : null,
-          h('button', {
-            type: 'button',
-            className: 'pfd-align-ground',
-            disabled: alignAnimating,
-            onClick: handleAlignGround,
-          }, translate('align.ground')),
-          h('div', { className: 'pfd-subsection-label' }, translate('align.direction')),
-          renderAlignAxisWidget(),
-          h('div', { className: 'pfd-note' }, translate('align.axisHint')),
-          h('div', { className: 'pfd-note' }, translate('align.groundHint')),
-          h('div', { className: 'pfd-note' }, translate('align.hint')),
-          isAnimationMode ? h('div', { className: 'pfd-note' }, translate('align.animationHint')) : null,
-          alignAnimating ? h('div', { className: 'pfd-note pfd-note--warn' }, translate('align.animating')) : null,
+          { key: 'align-selected', className: 'pfd-align-selected' },
+          h('span', { className: 'pfd-align-selected-face' }, alignFaceLabel(first.face)),
+          h('span', { className: 'pfd-align-selected-name' }, nameOf(first.partId)),
         ),
-      );
+        h('div', { key: 'align-pick-second', className: 'pfd-note' }, translate('align.pickSecond')),
+        second
+          ? h(
+              'div',
+              { key: 'align-second', className: 'pfd-note' },
+              translate('align.secondFace') + '：' + nameOf(second.partId) + ' · ' + alignFaceLabel(second.face),
+            )
+          : null,
+        movingRootCount > 1
+          ? h('div', { key: 'align-combo', className: 'pfd-note' }, translate('align.combo', { count: movingRootCount }))
+          : null,
+        hasChildSelected
+          ? h('div', { key: 'align-child', className: 'pfd-note' }, translate('align.childSelected'))
+          : null,
+        h('button', {
+          key: 'align-ground',
+          type: 'button',
+          className: 'pfd-align-ground',
+          disabled: alignAnimating,
+          onClick: handleAlignGround,
+        }, translate('align.ground')),
+        h('div', { key: 'align-direction', className: 'pfd-subsection-label' }, translate('align.direction')),
+        h(React.Fragment, { key: 'align-axis' }, renderAlignAxisWidget()),
+        h('div', { key: 'align-axis-hint', className: 'pfd-note' }, translate('align.axisHint')),
+        h('div', { key: 'align-ground-hint', className: 'pfd-note' }, translate('align.groundHint')),
+        h('div', { key: 'align-scope-hint', className: 'pfd-note' }, translate('align.hint')),
+        isAnimationMode ? h('div', { key: 'align-anim-hint', className: 'pfd-note' }, translate('align.animationHint')) : null,
+        alignAnimating ? h('div', { key: 'align-animating', className: 'pfd-note pfd-note--warn' }, translate('align.animating')) : null,
+      ];
     };
 
     const renderSnapshotsPanel = () => {
@@ -8333,27 +8602,35 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         modeSwitch,
       );
       const contourCount = drawContours.length;
+      const inferredRings = Array.isArray(snapshot.inferredRings) ? snapshot.inferredRings : [];
       const pointCount = drawPoints.length;
-      const hasDraft = contourCount > 0 || pointCount > 0 || draftOpenChainCount > 0;
+      const hasDraft = contourCount > 0 || inferredRings.length > 0 || pointCount > 0 || draftOpenChainCount > 0;
       const draftInfo = snapshot.draftInfo || {};
       const rings = Array.isArray(draftInfo.rings) ? draftInfo.rings : [];
+      const pendingRings = Array.isArray(snapshot.pendingRings) ? snapshot.pendingRings : [];
+      const expectedPartCount = Array.isArray(snapshot.pendingPartGroups) ? snapshot.pendingPartGroups.length : 0;
       const openCount = Array.isArray(draftInfo.openPoints) ? draftInfo.openPoints.length : 0;
       const branchCount = Array.isArray(draftInfo.branchPoints) ? draftInfo.branchPoints.length : 0;
       const ignoredCount = Number(draftInfo.ignoredEdgeCount) || 0;
-      const canGenerate = rings.length > 0;
+      const canGenerate = pendingRings.length > 0 && expectedPartCount > 0;
       const issues = openCount + branchCount + (ignoredCount > 0 ? 1 : 0);
-      const statusLine = rings.length > 0
-        ? translate(issues > 0 ? 'draw.statusPartial' : 'draw.statusReady', {
-            rings: String(rings.length),
-            issues: String(issues),
+      const statusLine = inferredRings.length > 0
+        ? translate('draw.statusInferred', {
+            rings: String(pendingRings.length),
+            parts: String(expectedPartCount),
           })
-        : branchCount > 0
-          ? translate('draw.statusBranch', { count: String(branchCount) })
-          : openCount > 0
-            ? translate('draw.statusOpen', { count: String(openCount) })
-            : hasDraft || hasGuideSelection
-              ? translate('draw.statusNone')
-              : translate('draw.empty');
+        : rings.length > 0
+          ? translate(issues > 0 ? 'draw.statusPartial' : 'draw.statusReady', {
+              rings: String(rings.length),
+              issues: String(issues),
+            })
+          : branchCount > 0
+            ? translate('draw.statusBranch', { count: String(branchCount) })
+            : openCount > 0
+              ? translate('draw.statusOpen', { count: String(openCount) })
+              : hasDraft || hasGuideSelection
+                ? translate('draw.statusNone')
+                : translate('draw.empty');
       const clearDrawingsNow = () => {
         // 有撤销兜底，不再二次确认。
         runAction(store, () => store.actions.clearDrawings());
@@ -8375,15 +8652,11 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             key: 'draw-commit',
             className: 'pfd-btn--primary',
             label: canGenerate
-              ? translate('draw.generateWithCount', { count: String(rings.length) })
+              ? translate('draw.generateWithCount', { count: String(expectedPartCount) })
               : translate('tool.commit'),
             onClick: handleCommitParts,
             disabled: !canGenerate,
           }),
-        ),
-        h(
-          'div',
-          { className: 'pfd-actions' },
         ),
         h(
           'div',
@@ -8473,7 +8746,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       (drawToolActive || (hasDrawDraft && selectedPartIds.length === 0));
     const showMaterialSection = view === '2d' || workspace === 'free';
     const showReferenceSection = view === '2d';
-    const showAlignSection = alignAvailable && alignActive;
     const showSnapshotsSection = snapshotsAvailable;
 
     const partsHint =
@@ -8489,7 +8761,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         : null;
     const materialHint = null; // A/B 已由区块头的小圆切换器表达，不再重复文字
     const referenceHint = referenceMeta ? referenceMeta.name : null;
-    const alignHint = alignFirstFace ? translate('align.firstFace') : translate('align.pickFirst');
     const snapshotsHint = snapshots.length > 0
       ? translate('section.snapshots.count', { count: String(snapshots.length) })
       : null;
@@ -8531,6 +8802,22 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const partsActionCard = partsView.cards.find((card) => card.action) || null;
     const partsExtraCards = partsView.cards.filter((card) => !card.action && card !== partsSummaryCard);
     const block = (children) => h('div', { className: 'pfd-stack-block' }, children);
+    // 两张卡片的正文都来自 React.Children.toArray（自带 .0/.1/… 前缀 key），
+    // 合并到同一个 block 前必须重新编 key，否则 key 冲突会让 React 复制/遗漏节点。
+    const withUniqueKeys = (nodes, prefix) =>
+      nodes.map((node, index) =>
+        React.isValidElement(node) ? React.cloneElement(node, { key: prefix + '-' + index }) : node,
+      );
+    // 「操作」不再单独成区块：动作按钮接在「零件」区块末尾，用一条分隔线隔开。
+    const partsCardBody = () =>
+      block([
+        ...withUniqueKeys(partsView.extras, 'parts-extra'),
+        ...(partsSummaryCard ? withUniqueKeys(partsSummaryCard.body, 'parts-summary') : []),
+        partsActionCard && partsSummaryCard
+          ? h('div', { key: 'parts-actions-divider', className: 'pfd-stack-divider' })
+          : null,
+        ...(partsActionCard ? withUniqueKeys(partsActionCard.body, 'parts-actions') : []),
+      ]);
     const partsCardDescriptors = [
       {
         id: 'parts',
@@ -8538,7 +8825,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         hint: partsHint,
         visible: true,
         accessory: null,
-        body: () => block(partsView.extras.concat(partsSummaryCard ? [partsSummaryCard.body] : [])),
+        body: partsCardBody,
       },
       ...partsExtraCards.map((card) => ({
         id: card.id,
@@ -8548,17 +8835,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         accessory: null,
         body: () => block(card.body),
       })),
-      partsActionCard
-        ? {
-            id: partsActionCard.id,
-            title: partsActionCard.title,
-            hint: null,
-            visible: true,
-            accessory: null,
-            body: () => block(partsActionCard.body),
-          }
-        : null,
-    ].filter(Boolean);
+    ];
 
     const sectionDescriptors = [
       ...partsCardDescriptors,
@@ -8583,14 +8860,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         visible: showReferenceSection,
         accessory: null,
         body: renderReferencePanel,
-      },
-      {
-        id: 'align',
-        title: translate('align.title'),
-        hint: alignHint,
-        visible: showAlignSection,
-        accessory: h(ToolButton, { key: 'align-exit', label: translate('align.exit'), onClick: exitAlign }),
-        body: renderAlignPanel,
       },
       {
         id: 'snapshots',
@@ -8913,6 +9182,29 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             ),
           )
         : null,
+      partMenu
+        ? h(
+            'div',
+            {
+              ref: partMenuRef,
+              className: 'pfd-context-menu',
+              role: 'menu',
+              'aria-label': nameOf(partMenu.partId),
+              style: { left: partMenu.x + 'px', top: partMenu.y + 'px' },
+            },
+            h('div', { className: 'pfd-context-menu-title' }, nameOf(partMenu.partId)),
+            h(
+              'button',
+              {
+                type: 'button',
+                role: 'menuitem',
+                className: 'pfd-context-menu-item pfd-context-menu-item--danger',
+                onClick: handlePartMenuDelete,
+              },
+              translate('props.deletePart'),
+            ),
+          )
+        : null,
       (toast || bindToast) ? h('div', { className: 'pfd-toast', role: 'status' }, toast || bindToast) : null,
       invertConfirmOpen
         ? h(
@@ -9010,6 +9302,32 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               },
               h('div', { className: 'pfd-calibration-title' }, translate('calibration.title')),
               h('div', { className: 'pfd-note' }, translate('calibration.hint')),
+              h(
+                'div',
+                { className: 'pfd-segmented pfd-calibration-target', role: 'group', 'aria-label': translate('calibration.target') },
+                [
+                  ['model', 'calibration.target.model'],
+                  ['reference', 'calibration.target.reference'],
+                  ['both', 'calibration.target.both'],
+                ].map(([key, labelKey]) =>
+                  h(
+                    'button',
+                    {
+                      key,
+                      type: 'button',
+                      className: 'pfd-segment' + (calibrationTarget === key ? ' pfd-segment--active' : ''),
+                      'aria-pressed': calibrationTarget === key ? 'true' : 'false',
+                      disabled: key !== 'model' && !hasReferenceLayerForCalibration,
+                      title: key !== 'model' && !hasReferenceLayerForCalibration
+                        ? translate('calibration.targetNoReference')
+                        : translate(labelKey),
+                      onClick: () => setCalibrationTarget(key),
+                    },
+                    translate(labelKey),
+                  ),
+                ),
+              ),
+              h('div', { className: 'pfd-note' }, translate('calibration.targetHint')),
               h(
                 'div',
                 { className: 'pfd-calibration-measure' },
@@ -9173,9 +9491,34 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             { className: 'pfd-calibration-backdrop', role: 'presentation' },
             h(
               'div',
-              { className: 'pfd-calibration-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': translate('file.newTitle') },
-              h('div', { className: 'pfd-calibration-title' }, translate(singleProjectMode ? 'file.resetTitle' : 'file.newTitle')),
-              h('div', { className: 'pfd-note' }, translate(singleProjectMode ? 'file.resetConfirm' : 'file.newConfirm')),
+              {
+                className: 'pfd-calibration-dialog',
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': translate(
+                  projectDialogKind === 'saveAs'
+                    ? 'file.saveAsTitle'
+                    : singleProjectMode ? 'file.resetTitle' : 'file.newTitle',
+                ),
+              },
+              h(
+                'div',
+                { className: 'pfd-calibration-title' },
+                translate(
+                  projectDialogKind === 'saveAs'
+                    ? 'file.saveAsTitle'
+                    : singleProjectMode ? 'file.resetTitle' : 'file.newTitle',
+                ),
+              ),
+              h(
+                'div',
+                { className: 'pfd-note' },
+                translate(
+                  projectDialogKind === 'saveAs'
+                    ? 'file.saveAsConfirm'
+                    : singleProjectMode ? 'file.resetConfirm' : 'file.newConfirm',
+                ),
+              ),
               singleProjectMode
                 ? h('div', { className: 'pfd-file-menu-current' }, projectName || translate('file.currentProjectLabel'))
                 : null,
@@ -9218,7 +9561,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                 }),
                 h(ToolButton, {
                   key: 'confirm-new',
-                  label: newProjectBusy ? translate('file.creating') : translate(singleProjectMode ? 'file.resetCurrent' : 'tool.new'),
+                  label: projectDialogKind === 'saveAs'
+                    ? (newProjectBusy ? translate('file.savingAs') : translate('file.saveAs'))
+                    : (newProjectBusy ? translate('file.creating') : translate(singleProjectMode ? 'file.resetCurrent' : 'tool.new')),
                   onClick: handleConfirmNewProject,
                   danger: true,
                   disabled: newProjectBusy,

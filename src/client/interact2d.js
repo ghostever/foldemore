@@ -28,8 +28,12 @@
  *    仍按候选名防御式探测，缺失时降级为只用 setHover 高亮吸附顶点）。
  */
 
+import { isPartVisibleInTree } from '../core/model.js';
+
 /** 顶点吸附阈值：屏幕像素（§5 规定 10px） */
 const SNAP_PX = 10;
+/** 编辑拖动：顶点/边吸附阈值（屏幕像素） */
+const EDIT_SNAP_EDGE_PX = 10;
 /** 左键位移超过该值视为拖拽，不当成点击 */
 const DRAG_PX = 4;
 const PICK_DOUBLE_MS = 400; // 描图：两次点击间隔在此范围内视为双击
@@ -216,7 +220,7 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
     const edgeMap = new Map();
     for (const partId of Object.keys(parts)) {
       const part = parts[partId];
-      if (!part || part.visible === false) continue;
+      if (!part || !isPartVisibleInTree(parts, partId)) continue;
       if (isolate.size > 0 && !isolate.has(partId)) continue;
       const edgeIds = Array.isArray(part.edgeIds) ? part.edgeIds : [];
       for (const edgeId of edgeIds) {
@@ -415,9 +419,15 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
 
   function updateHover(ev) {
     const state = getState();
-    // 2D 静息且已有选中零件：不显示任何零件 hover（整体移动只用手柄）。
+    // 2D 静息且已有选中零件：不显示零件/边 hover（整体移动只用手柄），
+    // 但顶点圆点已不再常驻，仍保留「hover 到顶点时出现一个点」的提示。
     if (state && state.view === '2d' && state.mode === 'select' && state.selectedPartId) {
-      pushHover(null);
+      const pick = pickAt(ev);
+      pushHover(
+        pick && pick.kind === 'vertex' && pick.vertexId
+          ? { partId: null, edgeId: null, vertexId: pick.vertexId }
+          : null,
+      );
       return;
     }
     const pick = pickAt(ev);
@@ -1313,24 +1323,100 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
     pushHover(null);
   }
 
-  /** 编辑拖动目标：优先吸附参考/零件顶点，其次测量边线。 */
+  /**
+   * 编辑拖动吸附候选：参考层（SVG 点/线）+ 其它可见零件的顶点/边。
+   * 排除正在编辑的零件本身（避免吸到自己的点/线造成退化形状）。
+   */
+  function editSnapCandidates(state, excludePartId, includeGuides = true) {
+    const parts = state.parts || {};
+    const segs = state.lineSegs || {};
+    const verts = state.vertices || {};
+    const isolate = new Set();
+    for (const id of Array.isArray(state.isolatePartIds) ? state.isolatePartIds : []) isolate.add(id);
+    if (state.isolatePartId) isolate.add(state.isolatePartId);
+    const vertices = [];
+    const edges = [];
+    const seenVertex = new Set();
+    const pushVertex = (id, pos) => {
+      if (!id || seenVertex.has(id) || !isVec2(pos)) return;
+      seenVertex.add(id);
+      vertices.push({ id, pos: [pos[0], pos[1]] });
+    };
+    if (includeGuides) {
+      for (const [id, vertex] of Object.entries(verts)) {
+        if (vertex && vertex.guide === true && isVec2(vertex.pos)) pushVertex(id, vertex.pos);
+      }
+      for (const [id, seg] of Object.entries(segs)) {
+        if (!seg || seg.guide !== true) continue;
+        const a = verts[seg.a];
+        const b = verts[seg.b];
+        if (a && b && isVec2(a.pos) && isVec2(b.pos)) edges.push({ id, a: a.pos, b: b.pos });
+      }
+    }
+    for (const [partId, part] of Object.entries(parts)) {
+      if (partId === excludePartId) continue;
+      if (!part || !isPartVisibleInTree(parts, partId)) continue;
+      if (isolate.size > 0 && !isolate.has(partId)) continue;
+      for (const edgeId of Array.isArray(part.edgeIds) ? part.edgeIds : []) {
+        const seg = segs[edgeId];
+        const va = seg && verts[seg.a];
+        const vb = seg && verts[seg.b];
+        if (!va || !vb || !isVec2(va.pos) || !isVec2(vb.pos)) continue;
+        pushVertex(seg.a, va.pos);
+        pushVertex(seg.b, vb.pos);
+        edges.push({ id: edgeId, a: va.pos, b: vb.pos });
+      }
+    }
+    return { vertices, edges };
+  }
+
+  /** 编辑拖动的最近吸附：顶点（10px）优先，其次边线投影（10px）。 */
+  function nearestEditSnap(raw, state, excludePartId, includeGuides = true) {
+    const ppw = pixelsPerWorld();
+    if (!raw || !(ppw > 0)) return null;
+    const candidates = editSnapCandidates(state, excludePartId, includeGuides);
+    let bestVertex = null;
+    let bestVertexDist = SNAP_PX / ppw;
+    for (const vertex of candidates.vertices) {
+      const d = worldDist(raw, vertex.pos);
+      if (d <= bestVertexDist) {
+        bestVertexDist = d;
+        bestVertex = vertex;
+      }
+    }
+    if (bestVertex) return { point: [bestVertex.pos[0], bestVertex.pos[1]], vertexId: bestVertex.id };
+    let bestEdgePoint = null;
+    let bestEdgeDist = EDIT_SNAP_EDGE_PX / ppw;
+    for (const edge of candidates.edges) {
+      const dx = edge.b[0] - edge.a[0];
+      const dy = edge.b[1] - edge.a[1];
+      const len2 = dx * dx + dy * dy;
+      if (len2 <= 1e-12) continue;
+      const t = Math.min(1, Math.max(0, ((raw[0] - edge.a[0]) * dx + (raw[1] - edge.a[1]) * dy) / len2));
+      const point = [edge.a[0] + dx * t, edge.a[1] + dy * t];
+      const d = worldDist(raw, point);
+      if (d <= bestEdgeDist) {
+        bestEdgeDist = d;
+        bestEdgePoint = point;
+      }
+    }
+    return bestEdgePoint ? { point: bestEdgePoint, vertexId: null } : null;
+  }
+
+  /** 编辑拖动目标：参考层/其它零件的点线吸附优先，否则自由拖动。 */
   function resolveEditTarget(ev, descriptor, state) {
     const raw = planePointAt(ev);
     if (!raw) return null;
-    const snapped = resolveDrawPointer(ev);
-    let target = snapped && snapped.point ? snapped.point : raw;
-    let snapVertexId = snapped && snapped.vertexId ? snapped.vertexId : null;
-    if (!snapVertexId && typeof nearestMeasureSnap === 'function') {
-      const edgeSnap = nearestMeasureSnap(raw, state);
-      if (edgeSnap && edgeSnap.point) {
-        target = edgeSnap.point;
-        snapVertexId = edgeSnap.vertexId || null;
-      }
-    }
-    if (descriptor.kind === 'vertex' && snapVertexId === descriptor.vertexId) {
-      return raw;
-    }
-    return target;
+    const excludePartId = descriptor && descriptor.kind === 'vertex' ? descriptor.partId : null;
+    // 与 resolveDrawPointer 一致：「吸附」开关关闭或按住 Alt 时不做参考吸附。
+    const snapEnabled = ev && ev.altKey
+      ? false
+      : (typeof getDrawSnap === 'function' ? getDrawSnap() !== false : true);
+    if (!snapEnabled) return raw;
+    // 参考层可被「显示参考线」开关整层隐藏；隐藏时不参与吸附，零件之间始终互相吸附。
+    const includeGuides = state.showGuides !== false;
+    const snap = nearestEditSnap(raw, state, excludePartId, includeGuides);
+    return snap && snap.point ? snap.point : raw;
   }
 
   function finishEditDrag() {
@@ -2046,7 +2132,6 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
   function destroy() {
     if (destroyed) return; // 幂等
     destroyed = true;
-    removeRightMarqueeEl();
     for (const [target, type, handler, options] of bindings) {
       if (target && typeof target.removeEventListener === 'function') {
         target.removeEventListener(type, handler, options);

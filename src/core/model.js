@@ -84,6 +84,8 @@ export const DEFAULT_UI_COLORS = Object.freeze({
   interaction: '#0057FF',
   open: '#D94A3D',
   branch: '#B63B58',
+  // 选中零件高亮（外轮廓 + 选中顶点）：默认纸感粉红，避免与 A 面黄 #FFDD00 混淆。
+  selection: '#D8516B',
 });
 
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
@@ -406,6 +408,29 @@ export function isRootPart(part) {
   return !(typeof part.parentId === 'string' && part.parentId.length > 0);
 }
 
+/** 祖先链深度上限：脏数据（互为父子）时不死循环。 */
+const MAX_VISIBILITY_DEPTH = 512;
+
+/**
+ * 有效可见性：自身 `visible !== false` 且所有祖先都可见。
+ *
+ * 语义要点：隐藏一个装配组只写根零件的 `visible`，子孙的 `visible` 保持原值；
+ * 渲染/拾取/选择都用这个推导值，所以「恢复显示」不需要回写任何子件状态。
+ */
+export function isPartVisibleInTree(parts, partId) {
+  if (!parts || typeof partId !== 'string' || !partId) return false;
+  let id = partId;
+  for (let depth = 0; depth < MAX_VISIBILITY_DEPTH; depth += 1) {
+    const part = parts[id];
+    if (!part || typeof part !== 'object') return false;
+    if (part.visible === false) return false;
+    const parentId = typeof part.parentId === 'string' ? part.parentId : '';
+    if (!parentId || !parts[parentId]) return true;
+    id = parentId;
+  }
+  return true;
+}
+
 /** @deprecated 旧语义（无父且无铰链）；3D 变换请使用 isRootPart。 */
 export function isFreePart(part) {
   if (!part || typeof part !== 'object') return false;
@@ -443,6 +468,19 @@ export function normalizeGlobalThickness(value) {
 /** 模型单位：未校准为 unitless；校准后为 mm（1 内部单位 = 1mm）。 */
 export function normalizeModelUnit(value) {
   return value === 'mm' ? 'mm' : 'unitless';
+}
+
+/**
+ * 累计尺寸校准比例（原始图纸/SVG 单位 → 当前模型单位）。
+ *
+ * 每次校准把几何原地缩放 ×factor，并把该 factor 累乘到这里；之后重新导入
+ * SVG / PNG 参考层时用它换算，保证参考层与已校准模型同一单位制。
+ * 老项目没有该字段时回落 1，并标记 `calibrationScaleUnknown` 供导入提示。
+ */
+export function normalizeCalibrationScale(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 1;
+  return Math.min(1e6, Math.max(1e-6, n));
 }
 
 const VIEWS = ['2d', '3d'];
@@ -522,6 +560,8 @@ export function createState() {
     hoverVertexId: null,
     bindParentId: null,
     drawContours: [],
+    inferredRings: [], // 自动推测的闭环（实线预览，未生成前可检查；不持久化）
+    inferredEdgeIds: [], // 推测闭环对应的参考线边（用于实线高亮，不持久化）
     drawPoints: [],
     draftOpenChains: [],
     drawPreview: null,
@@ -542,6 +582,9 @@ export function createState() {
     measureHoverEdgeId: null,
     unit: 'unitless',
     calibrated: false,
+    // 累计校准比例；calibrationScaleUnknown 只在内存中表示「老项目，比例未知」。
+    calibrationScale: 1,
+    calibrationScaleUnknown: false,
     snapshots: [],
     snapshotDuration: DEFAULT_SNAPSHOT_DURATION,
     timeline: createTimeline(),
@@ -564,6 +607,7 @@ export function createState() {
     referenceTraceOpacity: 0.5,
     referenceScale: 1,
     referenceRotation: 0,
+    referenceOnTop: false, // 参考层 2D 置顶（零件/边线之上，铰链/手柄之下）
     referenceImage: null, // 项目内 dataURL；序列化后跨刷新恢复
     referenceEdit: false,
     editHover: null,
@@ -871,6 +915,7 @@ export function serializeState(state) {
       typeof s.isolatePartId === 'string' && parts[s.isolatePartId] ? s.isolatePartId : null,
     unit: normalizeModelUnit(s.unit),
     calibrated: s.calibrated === true,
+    calibrationScale: normalizeCalibrationScale(s.calibrationScale),
     snapshots: normalizeSnapshots(s.snapshots),
     snapshotDuration: normalizeSnapshotDuration(s.snapshotDuration),
     timeline: normalizeTimeline(s.timeline),
@@ -890,6 +935,7 @@ export function serializeState(state) {
     referenceTraceOpacity: normalizeReferenceTraceOpacity(s.referenceTraceOpacity),
     referenceScale: normalizeReferenceScale(s.referenceScale),
     referenceRotation: normalizeReferenceRotation(s.referenceRotation),
+    referenceOnTop: s.referenceOnTop === true,
     showGuides: normalizeReferenceVisible(s.showGuides),
     edgeColor: normalizeHexColor(s.edgeColor, DEFAULT_EDGE_COLOR),
     edgeWidth: normalizeEdgeWidth(s.edgeWidth),
@@ -1020,6 +1066,8 @@ export function deserializeState(obj) {
     animationPose,
     worldOffset: normalizeWorldOffset(obj.worldOffset),
     mode: MODES.includes(obj.mode) ? obj.mode : 'select',
+    inferredRings: [], // 推测预览不持久化，载入项目时清空
+    inferredEdgeIds: [],
     drawContours: Array.isArray(obj.drawContours)
       ? obj.drawContours
         .filter((ring) => Array.isArray(ring))
@@ -1053,6 +1101,11 @@ export function deserializeState(obj) {
         : null,
     unit: normalizeModelUnit(obj.unit),
     calibrated: obj.calibrated === true,
+    // 老项目（2026-12 之前校准的）没有存过比例：按 1 处理并标记未知，导入参考层时提示。
+    calibrationScale: normalizeCalibrationScale(obj.calibrationScale),
+    calibrationScaleUnknown:
+      obj.calibrated === true &&
+      !(Number.isFinite(Number(obj.calibrationScale)) && Number(obj.calibrationScale) > 0),
     snapshots: normalizeSnapshots(obj.snapshots),
     snapshotDuration: normalizeSnapshotDuration(obj.snapshotDuration),
     timeline: normalizeTimeline(obj.timeline),
@@ -1080,6 +1133,7 @@ export function deserializeState(obj) {
         ? (Math.atan2(referenceTransform[1], referenceTransform[0]) * 180) / Math.PI
         : obj.referenceRotation,
     ),
+    referenceOnTop: obj.referenceOnTop === true,
     showGuides: normalizeReferenceVisible(obj.showGuides),
     referenceEdit: false,
     edgeColor: normalizeHexColor(obj.edgeColor, DEFAULT_EDGE_COLOR),
