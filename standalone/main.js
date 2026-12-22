@@ -8,7 +8,8 @@ import { createRoot } from 'react-dom/client';
 import { createStore } from '../src/client/store.js';
 import { createApp } from '../src/client/App.js';
 import { CSS } from '../src/client/styles.js';
-import { createTranslator } from '../src/client/i18n.js';
+import { createTranslator, localeService } from '../src/client/i18n.js';
+import { setMessageLocale, tr } from '../src/client/messages.js';
 import { bootstrapStorage } from '../src/client/storage.js';
 
 const runtimeConfig =
@@ -21,7 +22,7 @@ document.documentElement.dataset.foldemoreMode = runtimeMode;
 function showBootError(error) {
   const root = document.getElementById('root');
   if (root) {
-    root.textContent = 'Foldemore折的猫初始化失败：' + (error && error.message ? error.message : String(error));
+    root.textContent = tr('Foldemore 初始化失败：') + (error && error.message ? error.message : String(error));
     root.style.cssText = 'padding:24px;font:13px/1.6 system-ui,sans-serif;color:#e5484d;';
   }
   console.error('[paper-fold] 初始化失败', error);
@@ -41,7 +42,8 @@ async function mount() {
     initialState: boot.initialState || undefined,
     persistence: boot.persistence,
   });
-  const t = createTranslator();
+  const t = createTranslator(localeService);
+  setMessageLocale(localeService.getLocale());
   const ctx = { get: () => undefined, on: () => () => {}, effect: (fn) => fn() };
   const App = createApp({
     ctx,

@@ -245,3 +245,56 @@ test('direction and face mating also respect worldOffset', async () => {
   closeVec(a.center, b.center);
   closeVec(a.normal, [-b.normal[0], -b.normal[1], -b.normal[2]]);
 });
+
+test('face-to-face options: center coincide and normal same/opposite', async () => {
+  const { computeFaceMating, faceWorldInfo } = await import('../../src/core/align.js');
+  const state = makeState();
+  state.parts.p2 = {
+    ...state.parts.p1,
+    id: 'p2',
+    parentId: null,
+    rings: [[[200, 0], [300, 0], [300, 60], [200, 60]]],
+  };
+  state.partOrder = ['p1', 'p2'];
+  state.selectedPartId = 'p1';
+  const before = faceWorldInfo(state, 'p1', 'a');
+  const target = faceWorldInfo(state, 'p2', 'b');
+  const cases = [
+    { center: true, normal: 'opposite', sameCenter: true, sameNormal: -1 },
+    { center: true, normal: 'same', sameCenter: true, sameNormal: 1 },
+    { center: false, normal: 'opposite', sameCenter: false, sameNormal: -1 },
+    { center: false, normal: 'same', sameCenter: false, sameNormal: 1 },
+  ];
+  for (const item of cases) {
+    const result = computeFaceMating(
+      state,
+      { partId: 'p1', face: 'a' },
+      { partId: 'p2', face: 'b' },
+      { center: item.center, normal: item.normal },
+    );
+    assert.equal(result.ok, true, JSON.stringify(item));
+    assert.equal(result.center, item.center);
+    assert.equal(result.normal, item.normal);
+    const moved = {
+      ...state,
+      parts: { ...state.parts, p1: { ...state.parts.p1, freeMatrix: result.freeMatrix } },
+    };
+    const info = faceWorldInfo(moved, 'p1', 'a');
+    assert.equal(info.ok, true);
+    if (item.sameCenter) closeVec(info.center, target.center);
+    else {
+      // 面心不重合：A 面心落在 B 面平面上，保留平面内横向偏移。
+      const distance = (before.center[0] - target.center[0]) * target.normal[0]
+        + (before.center[1] - target.center[1]) * target.normal[1]
+        + (before.center[2] - target.center[2]) * target.normal[2];
+      const projected = [
+        before.center[0] - distance * target.normal[0],
+        before.center[1] - distance * target.normal[1],
+        before.center[2] - distance * target.normal[2],
+      ];
+      closeVec(info.center, projected);
+    }
+    const expected = item.sameNormal === 1 ? target.normal : [-target.normal[0], -target.normal[1], -target.normal[2]];
+    closeVec(info.normal, expected);
+  }
+});

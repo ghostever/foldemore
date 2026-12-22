@@ -172,6 +172,8 @@ test('编辑零件形状：吸附到其它零件的边线', () => {
 
 test('编辑零件形状：不吸附自己零件的其它点', () => {
   const { store, canvas, interact, partId } = makeHarness();
+  // 该测试验证“自己零件不参与吸附”，关闭网格吸附避免 95 被吸到 90/100 网格。
+  store.actions.setGridSnap(false);
   const movingId = vertexAt(store, partId, (pos) => pos[0] === 100 && pos[1] === 0);
   canvas.dispatchEvent(pointerEvent('pointerdown', 100, 0));
   for (let y = 10; y <= 90; y += 10) {
@@ -181,5 +183,42 @@ test('编辑零件形状：不吸附自己零件的其它点', () => {
   canvas.dispatchEvent(pointerEvent('pointerup', 100, 95));
   const pos = store.get().vertices[movingId].pos;
   assert.ok(Math.abs(pos[1] - 95) < 0.001, '自己的相邻顶点不应吸附（应停在 95）');
+  interact.destroy();
+});
+
+test('绘制：吸附到固定间距的网格交点', () => {
+  const { store, canvas, interact } = makeHarness();
+  store.actions.setGridStep(10);
+  store.actions.setGridSnap(true);
+  store.actions.setMode('draw');
+  canvas.dispatchEvent(pointerEvent('pointermove', 93, 47));
+  const state = store.get();
+  assert.equal(state.drawSnapType, 'grid');
+  assert.deepEqual(state.drawPreview, [90, 50]);
+  interact.destroy();
+});
+
+test('绘制：按住 Alt 跳过网格吸附', () => {
+  const { store, canvas, interact } = makeHarness();
+  store.actions.setGridStep(10);
+  store.actions.setGridSnap(true);
+  store.actions.setMode('draw');
+  canvas.dispatchEvent(pointerEvent('pointermove', 93, 47, { altKey: true }));
+  const state = store.get();
+  assert.equal(state.drawSnapType, null);
+  assert.deepEqual(state.drawPreview, [93, 47]);
+  interact.destroy();
+});
+
+test('绘制：网格隐藏时不吸附', () => {
+  const { store, canvas, interact } = makeHarness();
+  store.actions.setGridStep(10);
+  store.actions.setGridSnap(true);
+  store.actions.setShowGrid(false);
+  store.actions.setMode('draw');
+  canvas.dispatchEvent(pointerEvent('pointermove', 93, 47));
+  const state = store.get();
+  assert.equal(state.drawSnapType, null);
+  assert.deepEqual(state.drawPreview, [93, 47]);
   interact.destroy();
 });

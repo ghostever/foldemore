@@ -32,6 +32,8 @@ const PACKAGES = [
   { name: 'three', kind: '运行时' },
   { name: 'earcut', kind: '运行时' },
   { name: 'fflate', kind: '运行时' },
+  { name: 'mp4-muxer', kind: '运行时' },
+  { name: 'webm-muxer', kind: '运行时' },
   { name: 'esbuild', kind: '构建工具（不随运行时 bundle 分发）' },
 ];
 

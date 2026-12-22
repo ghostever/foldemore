@@ -48,6 +48,13 @@ export const CSS = `
   -webkit-font-smoothing: antialiased;
 }
 
+/* 英文界面使用专用拉丁字体；中文仍回退到系统中文栈。 */
+.pfd-app:lang(en) {
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+
+
 .pfd-app *,
 .pfd-app *::before,
 .pfd-app *::after {
@@ -786,6 +793,94 @@ export const CSS = `
   line-height: 1;
 }
 
+/* 网格设置：工具栏内的小 popover */
+.pfd-grid-menu {
+  position: relative;
+  pointer-events: auto;
+}
+
+.pfd-grid-menu-summary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 26px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 7px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  list-style: none;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 25%);
+}
+
+.pfd-grid-menu-summary::-webkit-details-marker {
+  display: none;
+}
+
+.pfd-grid-menu[open] > .pfd-grid-menu-summary {
+  color: var(--dsw-alias-label-primary);
+}
+
+.pfd-grid-menu-body {
+  position: absolute;
+  top: calc(100% + 7px);
+  left: 0;
+  z-index: 30;
+  width: 264px;
+  padding: 10px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-base);
+  box-shadow: 0 10px 26px rgb(27 37 75 / 18%);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.pfd-grid-menu-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--dsw-alias-label-primary);
+}
+
+.pfd-grid-step-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.pfd-grid-snap-switch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pfd-grid-snap-switch .pfd-switch-label {
+  white-space: nowrap;
+}
+
+.pfd-grid-snap-switch .pfd-switch-hint {
+  flex: 1 0 100%;
+  margin-left: 40px;
+  white-space: normal;
+  line-height: 1.4;
+}
+
+.pfd-grid-step-row input {
+  width: 78px;
+  padding: 3px 6px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-base);
+  color: inherit;
+  font: inherit;
+}
+
 /* ---------- reference image (PNG) editing ---------- */
 
 .pfd-texture-edit-layer {
@@ -1102,6 +1197,32 @@ export const CSS = `
   margin: 0;
   color: #1B254B;
   font-size: 11px;
+}
+
+.pfd-align-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 2px 0 4px;
+  padding: 8px;
+  border: 1px solid #DCD5C8;
+  border-radius: 7px;
+  background: #FFFDF8;
+}
+
+.pfd-align-normal {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pfd-align-normal .pfd-subsection-label {
+  margin: 0;
+}
+
+.pfd-align-normal .pfd-actions {
+  flex: 1 1 auto;
 }
 
 .pfd-align-ground {
@@ -1829,20 +1950,6 @@ export const CSS = `
   flex: 0 0 auto;
 }
 
-/* solid red delete button (right properties panel, under isolate) */
-.pfd-btn--delete {
-  color: #ffffff;
-  background: var(--dsw-alias-state-error-primary);
-  border-color: var(--dsw-alias-state-error-primary);
-}
-
-.pfd-btn--delete:hover:not(:disabled) {
-  color: #ffffff;
-  background: var(--dsw-alias-state-error-primary);
-  border-color: var(--dsw-alias-state-error-primary);
-  filter: brightness(1.08);
-}
-
 /* ---------- canvas overlays: bind confirm / hovered part name ---------- */
 
 .pfd-bind-confirm {
@@ -2142,7 +2249,7 @@ export const CSS = `
 .pfd-calibration-dialog {
   width: min(440px, calc(100vw - 48px));
   box-sizing: border-box;
-  padding: 18px 18px 14px;
+  padding: 22px 22px 18px;
   border: 1px solid var(--dsw-alias-border-secondary, rgba(255,255,255,0.16));
   border-radius: 10px;
   background: var(--dsw-alias-bg-layer-2, #22262c);
@@ -2631,12 +2738,9 @@ export const CSS = `
   color: #676D89;
 }
 
-/* 画布：暖纸 + 点阵 */
+/* 画布：暖纸；网格由 2D HTML Canvas 世界网格负责 */
 .pfd-canvas {
   background-color: #E7E5E1;
-  background-image: radial-gradient(circle, #D2CBBE 1px, transparent 1.2px);
-  background-size: 18px 18px;
-  background-position: 0 0;
 }
 
 .pfd-canvas-toggle,
@@ -2704,6 +2808,23 @@ export const CSS = `
 
 .pfd-calibration-title {
   font-weight: 800;
+}
+
+.pfd-calibration-dialog > .pfd-calibration-title {
+  margin-bottom: 10px;
+}
+
+.pfd-calibration-dialog .pfd-note {
+  line-height: 1.65;
+}
+
+.pfd-calibration-dialog .pfd-note + .pfd-note {
+  margin-top: 8px;
+}
+
+.pfd-calibration-dialog .pfd-confirm-actions {
+  margin-top: 16px;
+  gap: 8px;
 }
 
 .pfd-calibration-measure {
@@ -2915,12 +3036,6 @@ export const CSS = `
   border: 2px solid #F4F0E7;
   border-radius: 999px;
   background: #B8B1A5;
-}
-
-/* 更轻的点阵；避免和场景网格叠加过密 */
-.pfd-canvas {
-  background-image: radial-gradient(circle, rgba(118, 108, 92, 0.20) 1px, transparent 1.2px);
-  background-size: 16px 16px;
 }
 
 
@@ -3525,14 +3640,13 @@ export const CSS = `
   position: absolute;
   inset: 0;
   z-index: 3;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   pointer-events: none;
 }
 .pfd-viewfinder-frame {
-  position: relative;
+  position: absolute;
   box-sizing: border-box;
+  pointer-events: none;
+  cursor: default;
   border: 1px solid rgb(27 37 75 / 82%);
   box-shadow:
     inset 0 0 0 1px rgb(253 251 247 / 38%),
@@ -3558,12 +3672,38 @@ export const CSS = `
   border-right: 2px solid #1B254B;
   border-bottom: 2px solid #1B254B;
 }
+.pfd-viewfinder--editing .pfd-viewfinder-frame {
+  pointer-events: auto;
+  cursor: grab;
+}
+
+.pfd-viewfinder--editing .pfd-viewfinder-frame:active {
+  cursor: grabbing;
+}
+
+.pfd-viewfinder-handle {
+  position: absolute;
+  z-index: 2;
+  width: 12px;
+  height: 12px;
+  box-sizing: border-box;
+  border: 1.5px solid #1B254B;
+  border-radius: 2px;
+  background: #FFD84F;
+  pointer-events: auto;
+}
+
+.pfd-viewfinder-handle--nw { top: -6px; left: -6px; cursor: nwse-resize; }
+.pfd-viewfinder-handle--ne { top: -6px; right: -6px; cursor: nesw-resize; }
+.pfd-viewfinder-handle--sw { bottom: -6px; left: -6px; cursor: nesw-resize; }
+.pfd-viewfinder-handle--se { bottom: -6px; right: -6px; cursor: nwse-resize; }
+
 .pfd-viewfinder-settings {
   position: absolute;
   top: 50px;
   left: 10px;
   z-index: 4;
-  width: 218px;
+  width: 260px;
   padding: 8px 10px 9px;
   border: 1.5px solid #1B254B;
   border-radius: 6px;
@@ -3573,10 +3713,27 @@ export const CSS = `
   font-size: 11px;
   pointer-events: auto;
 }
-.pfd-viewfinder-settings-title {
+.pfd-viewfinder-settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin-bottom: 6px;
+}
+.pfd-viewfinder-settings-title {
   font-size: 11px;
   font-weight: 800;
+}
+.pfd-viewfinder-visible-switch {
+  flex: 0 0 auto;
+}
+.pfd-viewfinder-settings--disabled .pfd-viewfinder-settings-row,
+.pfd-viewfinder-settings--disabled .pfd-viewfinder-hint {
+  opacity: 0.45;
+  pointer-events: none;
+}
+.pfd-viewfinder-settings--disabled .pfd-viewfinder-ratio {
+  cursor: not-allowed;
 }
 .pfd-viewfinder-settings-row {
   display: flex;
@@ -4053,8 +4210,12 @@ export const CSS = `
 /* 动画模式：仅保留动画相关操作，隐藏结构/显示编辑入口 */
 .pfd-app--animation .pfd-eye-btn,
 .pfd-app--animation .pfd-badge--isolate,
-.pfd-app--animation .pfd-tree-parent {
+.pfd-app--animation .pfd-tree-parent:not(.pfd-tree-follow) {
   display: none !important;
+}
+
+.pfd-tree-follow {
+  color: #00897B;
 }
 .pfd-app--animation .pfd-parts-panel .pfd-section-title {
   /* 保留概要/折叠/3D 变换标题样式 */
@@ -4191,10 +4352,27 @@ export const CSS = `
   min-width: 0;
   min-height: 0;
 }
-.pfd-workspace > .pfd-canvas {
+.pfd-stage-scroll {
+  position: relative;
+  display: flex;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
+}
+.pfd-stage-scroll > .pfd-canvas {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+.pfd-stage-scroll--fixed {
+  overflow: auto;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+.pfd-stage-scroll--fixed > .pfd-canvas {
+  flex: 0 0 auto;
+  margin: auto;
 }
 .pfd-timeline-overlay {
   position: absolute;
@@ -4836,6 +5014,24 @@ body.pfd-resizing {
   box-shadow: 0 2px 6px rgb(0 0 0 / 16%);
 }
 
+.pfd-rail-tooltip {
+  position: fixed;
+  z-index: 220;
+  transform: translateY(-50%);
+  max-width: min(280px, 70vw);
+  padding: 5px 8px;
+  border: 1px solid rgb(253 251 247 / 18%);
+  border-radius: 7px;
+  background: #1B254B;
+  color: #FDFBF7;
+  box-shadow: 0 4px 12px rgb(27 37 75 / 24%);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: normal;
+  pointer-events: none;
+}
+
 .pfd-tool-rail-divider {
   height: 1.5px;
   margin: 1px 7px;
@@ -5248,7 +5444,123 @@ body.pfd-resizing {
 .pfd-settings-body {
   min-height: 0;
   padding: 4px 14px 14px;
+  overflow-x: hidden;
   overflow-y: auto;
+}
+
+.pfd-settings-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px 14px;
+  border-top: 1.5px solid #DCD5C8;
+}
+
+.pfd-reference-import-modal {
+  width: min(620px, 94vw);
+}
+
+.pfd-reference-import-file {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #DCD5C8;
+}
+
+.pfd-reference-import-file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pfd-reference-import-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #1B254B;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pfd-reference-import-file-name--empty {
+  color: #676D89;
+  font-weight: 500;
+}
+
+.pfd-reference-import-options {
+  display: flex;
+  flex-direction: column;
+  margin-top: 2px;
+}
+
+.pfd-ref-option-row {
+  display: grid;
+  grid-template-columns: minmax(210px, 0.9fr) minmax(0, 1.1fr);
+  align-items: center;
+  gap: 4px 14px;
+  padding: 10px 0;
+  border-bottom: 1px solid #EEE8DD;
+}
+
+.pfd-ref-option-row:last-child {
+  border-bottom: none;
+}
+
+.pfd-ref-option-control {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.pfd-ref-precision-control {
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: #676D89;
+}
+
+.pfd-ref-precision-control input {
+  flex: 0 0 70px;
+  width: 70px;
+}
+
+.pfd-ref-precision-control input:disabled {
+  opacity: 0.45;
+}
+
+.pfd-ref-option-hint {
+  min-width: 0;
+  color: #676D89;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.pfd-reference-import-note {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #DCD5C8;
+  color: #676D89;
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+@media (max-width: 520px) {
+  .pfd-ref-option-row {
+    grid-template-columns: 1fr;
+    gap: 4px;
+    padding: 9px 0;
+  }
+
+  .pfd-ref-option-hint {
+    padding-left: 40px;
+  }
 }
 
 /* ---------- storage mode badge / static single project ---------- */
@@ -5392,4 +5704,1597 @@ body.pfd-resizing {
   }
 }
 
+
+/* ---------- 步骤动画编辑面板 ---------- */
+.pfd-anim-submodes {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 4px;
+}
+
+.pfd-anim-submodes .pfd-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.pfd-step-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 12px;
+}
+
+.pfd-step-controls .pfd-btn {
+  height: 26px;
+  font-size: 11px;
+}
+
+.pfd-step-controls .pfd-tl-spacer {
+  flex: 1 1 auto;
+  min-width: 12px;
+}
+
+.pfd-step-controls .pfd-tl-zoom {
+  flex: 0 0 auto;
+}
+
+.pfd-step-number {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #4E566D;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.pfd-step-number .pfd-number {
+  width: 52px;
+  height: 24px;
+  padding: 0 4px;
+  font-size: 11px;
+}
+
+.pfd-step-scrub-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+}
+
+.pfd-step-scrub {
+  flex: 1 1 auto;
+  min-width: 80px;
+  width: auto;
+}
+
+.pfd-step-camera-count {
+  flex: 0 0 auto;
+  color: #7A8199;
+  font-size: 11px;
+}
+
+.pfd-step-body {
+  display: grid;
+  grid-template-columns: minmax(190px, 0.8fr) minmax(300px, 1.5fr);
+  gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0 12px 4px;
+  overflow: hidden;
+}
+
+.pfd-step-basket,
+.pfd-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  overflow: auto;
+  padding-right: 4px;
+}
+
+.pfd-step-col-title {
+  flex: 0 0 auto;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 2px 4px;
+  background: #F4F0E7;
+  color: #7A8199;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.pfd-step-basket-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 2px 4px;
+  border-radius: 6px;
+}
+
+.pfd-step-basket-row:hover {
+  background: #ECE7DC;
+}
+
+.pfd-step-basket-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pfd-step-badge {
+  flex: 0 0 auto;
+  padding: 2px 5px;
+  border: 1px solid #D7D1C4;
+  border-radius: 999px;
+  color: #7A8199;
+  font-size: 10px;
+}
+
+.pfd-step-badge--in {
+  border-color: #1B254B;
+  color: #1B254B;
+  background: #FFD84F;
+}
+
+.pfd-step-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.pfd-step-row:hover {
+  background: #ECE7DC;
+}
+
+.pfd-step-row--active {
+  border-color: #1B254B;
+  background: #FFF8D9;
+}
+
+.pfd-step-row-index {
+  flex: 0 0 auto;
+  width: 20px;
+  color: #7A8199;
+  font-size: 11px;
+  text-align: right;
+}
+
+.pfd-step-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.pfd-step-row-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pfd-step-row-meta {
+  color: #7A8199;
+  font-size: 10px;
+}
+
+.pfd-step-row-actions {
+  flex: 0 0 auto;
+  gap: 3px;
+}
+
+.pfd-step-row-actions .pfd-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  font-size: 11px;
+}
+
+.pfd-step-empty {
+  padding: 10px 4px;
+  color: #7A8199;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+
+/* ---------- 步骤动画：左侧篮子 + 横向步骤轨道 ---------- */
+.pfd-step-current {
+  position: absolute;
+  left: 48px;
+  bottom: calc(var(--pfd-sidebar-cover, 0px) + 48px);
+  z-index: 21;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px 24px 18px;
+  border: 0;
+  border-radius: 16px;
+  background: rgb(253 251 247 / 0.93);
+  box-shadow: 0 2px 0 rgb(27 37 75 / 0.14);
+  color: #1B254B;
+  pointer-events: none;
+  user-select: none;
+}
+
+.pfd-step-current--draggable {
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+}
+.pfd-step-current--draggable:active {
+  cursor: grabbing;
+}
+
+.pfd-step-current-label {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.pfd-step-current-index {
+  display: flex;
+  align-items: baseline;
+  gap: 1px;
+  color: #1B254B;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.pfd-step-current-major {
+  font-size: 34px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.pfd-step-current-minor {
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.pfd-step-minimap {
+  position: absolute;
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: hidden;
+  border: 1.5px solid #1B254B;
+  border-radius: 12px;
+  background: #FDFBF7;
+  box-shadow: 0 3px 0 rgb(27 37 75 / 0.14);
+  color: #1B254B;
+}
+
+.pfd-step-minimap-head {
+  flex: 0 0 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 32px;
+  padding: 0 6px 0 10px;
+  border-bottom: 1px solid #CFC8BC;
+  background: #F7F2E8;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.pfd-step-minimap-head:active {
+  cursor: grabbing;
+}
+
+.pfd-step-minimap-title {
+  min-width: 0;
+  overflow: hidden;
+  color: #1B254B;
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.pfd-step-minimap-head-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 3px;
+}
+
+.pfd-step-minimap-btn {
+  height: 22px;
+  min-width: 22px;
+  padding: 0 6px;
+  border: 1px solid #1B254B;
+  border-radius: 6px;
+  background: #FFFDF8;
+  color: #1B254B;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.pfd-step-minimap-btn:hover {
+  background: #FFD84F;
+}
+
+.pfd-step-minimap-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  padding: 0;
+}
+
+.pfd-step-minimap-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  background: #FBF8F0;
+  cursor: grab;
+  touch-action: none;
+}
+
+.pfd-step-minimap-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+}
+
+.pfd-step-minimap-bg {
+  fill: #FBF8F0;
+}
+
+.pfd-step-minimap-group {
+  cursor: pointer;
+  outline: none;
+}
+
+.pfd-step-minimap-group--in-stage {
+  opacity: 0.35;
+}
+
+.pfd-step-minimap-group:focus-visible .pfd-step-minimap-shape {
+  stroke: #D8516B;
+  stroke-width: 2.5;
+}
+
+.pfd-step-minimap-shape {
+  pointer-events: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.pfd-step-minimap-hit {
+  cursor: pointer;
+}
+
+.pfd-step-minimap-labels {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.pfd-step-minimap-label {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 5px;
+  border: 1px solid rgb(27 37 75 / 0.28);
+  border-radius: 5px;
+  background: rgb(253 251 247 / 0.9);
+  box-shadow: 0 1px 0 rgb(27 37 75 / 0.08);
+  color: #1B254B;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.pfd-step-minimap-label em {
+  color: #7A8199;
+  font-size: 9px;
+  font-style: normal;
+  font-weight: 600;
+}
+
+.pfd-step-minimap-label--in-stage {
+  opacity: 0.65;
+}
+
+.pfd-step-minimap-step-labels {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.pfd-step-minimap-step-number {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  color: #0F1733;
+  font-size: 19px;
+  font-weight: 900;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  pointer-events: none;
+  paint-order: stroke fill;
+  -webkit-text-stroke: 3px #FFFDF8;
+  text-shadow:
+    -1px -1px 0 #FFFDF8,
+    1px -1px 0 #FFFDF8,
+    -1px 1px 0 #FFFDF8,
+    1px 1px 0 #FFFDF8,
+    0 0 3px #FFFDF8;
+}
+
+.pfd-step-minimap-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  touch-action: none;
+}
+
+.pfd-step-minimap-resize::before {
+  content: '';
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 8px;
+  height: 8px;
+  border-right: 1.5px solid #1B254B;
+  border-bottom: 1.5px solid #1B254B;
+  opacity: 0.5;
+}
+
+.pfd-step-minimap-body .pfd-step-empty {
+  padding: 16px;
+  color: #7A8199;
+  font-size: 11px;
+}
+
+.pfd-step-basket-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  height: 100%;
+  min-height: 0;
+  padding: 10px 10px 16px;
+  overflow: auto;
+}
+
+.pfd-step-basket-title {
+  flex: 0 0 auto;
+  padding: 2px 2px 6px;
+  color: #1B254B;
+  font-size: 12px;
+  font-weight: 800;
+  background: linear-gradient(transparent 58%, #FFD84F 58%);
+}
+
+.pfd-step-tracks-wrap {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0;
+  gap: 0;
+  border-top: 1px solid #1B254B;
+  background: #FAF7EF;
+}
+
+.pfd-step-track-names {
+  flex: 0 0 238px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-right: 1px solid rgb(27 37 75 / 38%);
+  background: #F7F2E8;
+}
+
+.pfd-step-track-names .pfd-tl-tracks-head {
+  flex: 0 0 20px;
+}
+
+.pfd-step-camera-row {
+  flex: 0 0 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 36px;
+  padding: 0 8px;
+  border-bottom: 1px solid #D7D1C4;
+  box-sizing: border-box;
+}
+
+.pfd-step-step-name-row {
+  flex: 0 0 88px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 88px;
+  padding: 0 8px;
+  box-sizing: border-box;
+}
+
+.pfd-step-track-count {
+  color: #7A8199;
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.pfd-step-camera-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: #1B254B;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.pfd-step-camera-keybtn {
+  flex: 0 0 18px;
+  margin-left: 0;
+  width: 18px;
+  height: 18px;
+  pointer-events: auto;
+}
+
+.pfd-step-camera-keybtn:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.pfd-step-track-fixed-label {
+  display: inline-flex;
+  align-items: center;
+  color: #1B254B;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.pfd-step-camera-key--selected {
+  background: #FFF1C2;
+  outline: 2px solid #B7791F;
+  outline-offset: 2px;
+}
+
+.pfd-step-camera-key--dragging {
+  cursor: grabbing;
+  opacity: 0.8;
+}
+
+.pfd-step-track-tag {
+  position: absolute;
+  left: 8px;
+  top: 2px;
+  z-index: 1;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(244, 240, 231, 0.92);
+  color: #7A8199;
+  font-size: 10px;
+  pointer-events: none;
+}
+
+.pfd-step-track-labels {
+  flex: 0 0 74px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  color: #7A8199;
+  font-size: 11px;
+}
+
+.pfd-step-ruler-spacer {
+  height: 22px;
+}
+
+.pfd-step-track-label {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  border-top: 1px solid #D7D1C4;
+  padding-left: 2px;
+}
+
+.pfd-step-track-label:nth-child(2) { height: 36px; }
+.pfd-step-track-label:nth-child(3) { height: 88px; }
+
+.pfd-step-scroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 8px;
+}
+
+.pfd-step-content {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 144px;
+  height: 100%;
+}
+
+.pfd-step-ruler {
+  position: relative;
+  flex: 0 0 20px;
+  height: 20px;
+  border-bottom: 1px solid rgb(27 37 75 / 34%);
+  background: #FBF8F0;
+  cursor: ew-resize;
+  user-select: none;
+}
+
+.pfd-step-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  color: #676D89;
+  font-size: 8.5px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.pfd-step-tick i {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 5px;
+  background: rgb(27 37 75 / 40%);
+}
+
+.pfd-step-tick b {
+  position: absolute;
+  left: 2px;
+  top: 7px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.pfd-step-grid {
+  position: absolute;
+  top: 20px;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.pfd-step-grid-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(27, 37, 75, 0.10);
+}
+
+.pfd-step-camera-track {
+  position: relative;
+  z-index: 1;
+  flex: 0 0 36px;
+  height: 36px;
+  border-bottom: 1px solid #D7D1C4;
+  background: rgba(255, 255, 255, 0.35);
+}
+
+.pfd-step-camera-key {
+  position: absolute;
+  top: 12px;
+  transform: translateX(-50%);
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #B7791F;
+  font-size: 13px;
+  line-height: 22px;
+  cursor: pointer;
+}
+
+.pfd-step-camera-key:hover {
+  background: #FFF1C2;
+}
+
+.pfd-step-track {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 88px;
+  background: rgba(255, 255, 255, 0.35);
+  touch-action: none;
+}
+
+.pfd-step-track-empty {
+  position: absolute;
+  left: 8px;
+  top: 10px;
+  color: #8A8F9C;
+  font-size: 11px;
+}
+
+.pfd-step-track-empty--steps {
+  left: 12px;
+  top: 28px;
+}
+
+.pfd-step-camera-track .pfd-step-track-empty {
+  left: 10px;
+  top: 21px;
+}
+
+.pfd-step-card {
+  position: absolute;
+  top: 20px;
+  height: 60px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 2px;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border: 1.5px solid #1B254B;
+  border-radius: 13px;
+  background: #FDFBF7;
+  color: #1B254B;
+  cursor: grab;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+  box-shadow: 0 1px 0 rgba(27, 37, 75, 0.12);
+}
+
+.pfd-step-card:hover {
+  background: #FFF8D9;
+}
+
+.pfd-step-card--active {
+  background: #FFD84F;
+  box-shadow: 0 2px 0 #1B254B;
+}
+
+.pfd-step-insert-zone {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 4;
+  cursor: pointer;
+  background: transparent;
+}
+
+.pfd-step-insert-zone::before {
+  content: '';
+  position: absolute;
+  left: var(--pfd-insert-line-left, 50%);
+  top: 18px;
+  bottom: 0;
+  width: 2px;
+  transform: translateX(-50%);
+  background: #B45309;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.pfd-step-insert-zone:hover::before {
+  opacity: 1;
+}
+
+.pfd-step-insert-zone--active::before {
+  top: 0;
+  opacity: 1;
+}
+
+.pfd-step-insert-plus {
+  position: absolute;
+  left: var(--pfd-insert-line-left, 50%);
+  top: 0;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  line-height: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.pfd-step-insert-plus svg {
+  display: block;
+}
+
+.pfd-step-insert-zone:hover .pfd-step-insert-plus {
+  opacity: 1;
+}
+
+.pfd-step-insert-zone--active .pfd-step-insert-plus {
+  opacity: 0;
+}
+
+.pfd-step-card-sub {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #7A8199;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.1;
+}
+
+.pfd-step-card--active .pfd-step-card-sub {
+  color: #4E566D;
+}
+
+.pfd-step-card--delete {
+  background: #FFE3E1;
+  border-color: #D8516B;
+  color: #7A1F2B;
+  box-shadow: 0 0 0 3px rgba(216, 81, 107, 0.18);
+  opacity: 0.9;
+}
+
+.pfd-step-card--delete .pfd-step-card-label,
+.pfd-step-card--delete .pfd-step-card-meta,
+.pfd-step-card--delete .pfd-step-card-index {
+  color: #7A1F2B;
+}
+
+.pfd-step-card--stage {
+  background: #5E9D70;
+  color: #F2FFF5;
+}
+
+.pfd-step-card--stage .pfd-step-card-sub {
+  color: #E3F5E7;
+}
+
+.pfd-step-card--stage:hover {
+  background: #578F67;
+}
+
+.pfd-step-card--stage.pfd-step-card--active {
+  background: #FFD84F;
+  color: #1B254B;
+}
+
+.pfd-step-card--stage.pfd-step-card--active .pfd-step-card-sub {
+  color: #4E566D;
+}
+
+.pfd-step-card--active:hover,
+.pfd-step-card--stage.pfd-step-card--active:hover {
+  background: #FFD84F;
+}
+
+.pfd-step-card--range-selected {
+  outline: 2px solid #D8516B;
+  outline-offset: 2px;
+}
+
+.pfd-step-marquee {
+  position: absolute;
+  top: 56px;
+  bottom: 0;
+  z-index: 5;
+  border: 1.5px solid #1B254B;
+  background: rgb(255 216 79 / 14%);
+  pointer-events: none;
+}
+
+.pfd-step-card--dragging {
+  opacity: 0;
+  cursor: grabbing;
+}
+
+.pfd-step-card-placeholder {
+  position: absolute;
+  top: 20px;
+  height: 60px;
+  box-sizing: border-box;
+  border: 1.5px dashed #1B254B;
+  border-radius: 13px;
+  background: transparent;
+  opacity: 0.65;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.pfd-step-drag-ghost {
+  position: fixed;
+  z-index: 120;
+  margin: 0;
+  pointer-events: none;
+  cursor: grabbing;
+  opacity: 0.68;
+  box-shadow: 0 4px 12px rgba(27, 37, 75, 0.22);
+}
+
+.pfd-step-drag-ghost.pfd-step-card--delete {
+  opacity: 1;
+}
+
+.pfd-step-card--drop {
+  outline: 2px dashed #B7791F;
+  outline-offset: 2px;
+}
+
+.pfd-step-card-index {
+  flex: 0 0 auto;
+  color: #7A8199;
+  font-size: 10px;
+  line-height: 1;
+}
+
+.pfd-step-card--active .pfd-step-card-index {
+  color: #1B254B;
+}
+
+.pfd-step-card-label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.pfd-step-card-meta {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #7A8199;
+  font-size: 10px;
+  line-height: 1;
+}
+
+.pfd-step-card--active .pfd-step-card-meta {
+  color: #4E566D;
+}
+
+.pfd-step-playhead {
+  position: absolute;
+  top: 20px;
+  bottom: 0;
+  z-index: 6;
+  width: 2px;
+  margin-left: -1px;
+  background: #FFD84F;
+  box-shadow: 0 0 0 1px rgb(27 37 75 / 18%);
+  cursor: ew-resize;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+
+
+/* Step-mode installation guide export dialog */
+.pfd-install-guide-dialog {
+  width: min(500px, calc(100vw - 48px));
+}
+
+.pfd-install-guide-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 8px;
+}
+
+.pfd-install-guide-mode {
+  padding: 6px 10px;
+  border: 1.5px solid #1B254B;
+  border-radius: 8px;
+  background: #FDFBF7;
+  color: #1B254B;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pfd-install-guide-mode:hover {
+  background: #FFF8D9;
+}
+
+.pfd-install-guide-mode--active {
+  background: #FFD84F;
+  font-weight: 800;
+}
+
+.pfd-install-guide-mode:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.pfd-install-guide-mode-hint {
+  min-height: 1.65em;
+}
+
+.pfd-install-guide-warning {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1.5px solid #C92A20;
+  border-radius: 8px;
+  background: #FFF3F3;
+  color: #C92A20;
+  font-weight: 600;
+}
+
+.pfd-install-guide-progress {
+  margin-top: 10px;
+}
+
+.pfd-install-guide-progress-text {
+  margin-bottom: 5px;
+  color: #676D89;
+  font-variant-numeric: tabular-nums;
+}
+
+.pfd-install-guide-progress-track {
+  height: 8px;
+  overflow: hidden;
+  border: 1px solid #1B254B;
+  border-radius: 999px;
+  background: #FDFBF7;
+}
+
+.pfd-install-guide-progress-bar {
+  height: 100%;
+  background: #FFD84F;
+  transition: width 120ms linear;
+}
+
+
+/* ---------- steps sidebar: parts list + photo set ---------- */
+.pfd-stack-head--static {
+  cursor: default;
+}
+.pfd-stack-head--static:hover {
+  background: transparent;
+}
+.pfd-steps-sidebar .pfd-panel-body--stack {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.pfd-steps-sidebar .pfd-step-minimap {
+  position: relative;
+  left: auto;
+  top: auto;
+  flex: 0 0 auto;
+  width: 100% !important;
+  box-sizing: border-box;
+  border-top: 0;
+  border-right: 0;
+  border-left: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.pfd-steps-sidebar .pfd-step-minimap-head {
+  padding-left: 2px;
+  cursor: default;
+}
+.pfd-steps-sidebar .pfd-step-minimap-head:active {
+  cursor: default;
+}
+.pfd-steps-sidebar .pfd-step-minimap--collapsed {
+  height: auto !important;
+  min-height: 0;
+}
+.pfd-steps-sidebar .pfd-step-minimap--collapsed .pfd-step-minimap-body,
+.pfd-steps-sidebar .pfd-step-minimap--collapsed .pfd-step-minimap-resize {
+  display: none;
+}
+.pfd-steps-sidebar .pfd-step-minimap-resize {
+  right: 0;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: 10px;
+  cursor: ns-resize;
+}
+.pfd-steps-sidebar .pfd-step-minimap-resize::after {
+  position: absolute;
+  top: 3px;
+  left: 50%;
+  width: 28px;
+  height: 3px;
+  border-radius: 999px;
+  background: #CFC8BC;
+  content: "";
+  transform: translateX(-50%);
+}
+.pfd-steps-photo-section {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  border-bottom: 0;
+}
+.pfd-steps-photo-section .pfd-stack-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0 0 6px;
+}
+.pfd-step-photo-list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  padding: 4px 2px 2px;
+  overflow-y: auto;
+}
+.pfd-step-photo-empty {
+  padding: 16px 8px;
+  color: #676D89;
+  font-size: 11px;
+}
+.pfd-step-photo-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px;
+  border: 1px solid #DCD5C8;
+  border-radius: 8px;
+  background: #FBF8F0;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.pfd-step-photo-item:active {
+  cursor: grabbing;
+}
+.pfd-step-photo-index {
+  flex: 0 0 auto;
+  width: 18px;
+  color: #676D89;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.pfd-step-photo-thumb {
+  flex: 0 0 auto;
+  width: 64px;
+  height: 36px;
+  padding: 0;
+  overflow: hidden;
+  border: 1.5px solid #1B254B;
+  border-radius: 4px;
+  background: #FDFBF7;
+  cursor: zoom-in;
+}
+.pfd-step-photo-thumb:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+.pfd-step-photo-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.pfd-step-photo-thumb-empty {
+  color: #676D89;
+  font-size: 11px;
+}
+.pfd-step-photo-meta {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  line-height: 1.25;
+}
+.pfd-step-photo-step {
+  overflow: hidden;
+  color: #1B254B;
+  font-size: 10px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pfd-step-photo-time {
+  color: #676D89;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+.pfd-step-photo-remove {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #676D89;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.pfd-step-photo-remove:hover {
+  background: #FFE8E6;
+  color: #C92A20;
+}
+.pfd-step-photo-clear {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 10px;
+}
+.pfd-step-photo-preview-dialog {
+  width: min(900px, calc(100vw - 48px));
+}
+.pfd-step-photo-preview-image {
+  margin: 10px 0;
+  max-height: 65vh;
+  overflow: auto;
+  border: 1px solid #CFC8BC;
+  border-radius: 8px;
+  background: #FDFBF7;
+  text-align: center;
+}
+.pfd-step-photo-preview-image img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 65vh;
+  object-fit: contain;
+}
+.pfd-install-guide-sources {
+  margin: 10px 0 6px;
+}
+.pfd-install-guide-source-title {
+  margin-bottom: 5px;
+  color: #676D89;
+  font-size: 10px;
+  font-weight: 600;
+}
+.pfd-install-guide-mode-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+
+.pfd-steps-photo-section.pfd-stack-section--collapsed {
+  flex: 0 0 auto;
+}
+.pfd-step-photo-item--dragging {
+  border-style: dashed;
+  border-color: #1B254B;
+  background: transparent;
+  opacity: 0.65;
+  cursor: grabbing;
+}
+.pfd-step-photo-item--dragging > * {
+  visibility: hidden;
+}
+.pfd-step-photo-drop-line {
+  flex: 0 0 auto;
+  height: 2px;
+  margin: 1px 2px;
+  border-radius: 999px;
+  background: #CFC8BC;
+  pointer-events: none;
+}
+.pfd-install-guide-mode--active:hover {
+  background: #FFD84F;
+}
+.pfd-viewfinder-ratio--active:hover {
+  background: #FFD84F;
+}
+
+.pfd-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.pfd-dialog-head .pfd-calibration-title,
+.pfd-dialog-head .pfd-migration-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+}
+.pfd-dialog-head .pfd-projects-close {
+  flex: 0 0 auto;
+}
+.pfd-projects-close:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.pfd-install-guide-background {
+  margin: 10px 0 6px;
+}
+.pfd-install-guide-background .pfd-color-row {
+  margin-top: 6px;
+}
+.pfd-install-guide-background-hint {
+  margin-top: 4px;
+}
+
+.pfd-guide-bg-options {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 6px;
+}
+.pfd-guide-bg-option {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.pfd-guide-bg-caption {
+  color: #676D89;
+  font-size: 10px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.pfd-guide-bg-option--selected .pfd-guide-bg-caption {
+  color: #1B254B;
+  font-weight: 700;
+}
+.pfd-guide-bg-swatch {
+  width: 44px !important;
+  height: 28px !important;
+  padding: 0;
+  border: 1.5px solid #1B254B;
+  border-radius: 7px;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12);
+  cursor: pointer;
+}
+.pfd-guide-bg-swatch:not(:disabled):hover {
+  border-color: #1B254B;
+}
+.pfd-guide-bg-swatch:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.pfd-guide-bg-swatch--selected,
+.pfd-guide-bg-swatch--selected:hover {
+  outline: 2px solid #FFD84F;
+  outline-offset: 2px;
+}
+.pfd-guide-bg-swatch--transparent {
+  background-color: #FFF;
+  background-image:
+    linear-gradient(45deg, #D8D1C6 25%, transparent 25%, transparent 75%, #D8D1C6 75%),
+    linear-gradient(45deg, #D8D1C6 25%, transparent 25%, transparent 75%, #D8D1C6 75%);
+  background-position: 0 0, 6px 6px;
+  background-size: 12px 12px;
+}
+
+.pfd-camera-fov-hint {
+  margin: 4px 0 8px;
+}
+
+.pfd-camera-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 6px 0 8px;
+}
+.pfd-camera-setting-label {
+  color: #1B254B;
+  font-size: 11px;
+}
+.pfd-camera-setting-value {
+  color: #1B254B;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.pfd-camera-tune-btn {
+  height: 28px;
+  font-size: 11px;
+}
+.pfd-camera-hud {
+  position: absolute;
+  right: 12px;
+  bottom: calc(var(--pfd-sidebar-cover, 0px) + 12px);
+  z-index: 45;
+  box-sizing: border-box;
+  width: min(292px, calc(100% - 24px));
+  padding: 10px 12px 12px;
+  border: 2px solid #1B254B;
+  border-radius: 14px;
+  background: #FDFBF7;
+  color: #1B254B;
+  box-shadow: 0 8px 24px rgba(27, 37, 75, 0.22);
+  pointer-events: auto;
+}
+.pfd-camera-hud-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+.pfd-camera-hud-title {
+  font-size: 13px;
+  font-weight: 800;
+}
+.pfd-camera-hud-close {
+  width: 26px;
+  height: 26px;
+  font-size: 15px;
+}
+.pfd-camera-hud .pfd-slider-block {
+  margin: 4px 0 6px;
+}
+.pfd-camera-hud-hint {
+  margin: 0 0 9px;
+  color: #676D89;
+  font-size: 10px;
+  line-height: 1.4;
+}
+.pfd-camera-hud-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pfd-camera-hud-actions .pfd-btn {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 10px;
+}
+
+.pfd-reference-import-scale {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid #CFC8BC;
+  border-radius: 8px;
+  background: #FFF8D9;
+  color: #1B254B;
+  font-size: 10px;
+  line-height: 1.5;
+}
+.pfd-reference-import-scale--warn {
+  border-color: #D6A35A;
+  background: #FFF3E2;
+  color: #7A4300;
+}
+.pfd-reference-import-scale-hint {
+  margin-top: 6px;
+  color: #676D89;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.pfd-install-guide-video-options {
+  margin: 10px 0 6px;
+}
+.pfd-install-guide-video-speed {
+  margin-top: 10px;
+}
+.pfd-install-guide-video-hint {
+  margin-top: 4px;
+  color: #B45309;
+}
+.pfd-install-guide-speed-hint {
+  margin: 4px 0 0;
+  color: #676D89;
+  font-size: 10px;
+  line-height: 1.4;
+}
+.pfd-install-guide-video-cover {
+  margin-top: 11px;
+  padding-top: 10px;
+  border-top: 1px dashed rgb(27 37 75 / 14%);
+}
+.pfd-install-guide-cover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.pfd-install-guide-cover-current {
+  flex: 0 0 auto;
+  padding: 3px 9px;
+  font-size: 10px;
+}
+.pfd-install-guide-cover-editor {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 8px;
+}
+.pfd-install-guide-cover-preview {
+  flex: 0 0 172px;
+  width: 172px;
+  aspect-ratio: 16 / 9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border: 1px solid rgb(27 37 75 / 16%);
+  border-radius: 6px;
+  background: #E7E5E1;
+  color: #676D89;
+  font-size: 10px;
+  line-height: 1.4;
+  text-align: center;
+}
+.pfd-install-guide-cover-preview img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.pfd-install-guide-cover-preview-empty {
+  padding: 6px;
+}
+.pfd-install-guide-cover-fields {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.pfd-install-guide-cover-hint {
+  margin: 3px 0 0;
+  color: #676D89;
+  font-size: 10px;
+  line-height: 1.4;
+}
 `;

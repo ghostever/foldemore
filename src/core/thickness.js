@@ -142,6 +142,40 @@ function rayHitDistance(rings, origin, dir) {
   return best;
 }
 
+/** 两条平面线段的最短距离；相交时为 0（用于薄壁上的铰链倒角防穿透）。 */
+function segmentDistance2D(a, b, c, d) {
+  const cross = (p, q, r) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+  const d1 = cross(a, b, c);
+  const d2 = cross(a, b, d);
+  const d3 = cross(c, d, a);
+  const d4 = cross(c, d, b);
+  const intersects = ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+  if (intersects) return 0;
+  const pointSegment = (p, q, r) => {
+    const dx = r[0] - q[0];
+    const dy = r[1] - q[1];
+    const len2 = dx * dx + dy * dy;
+    let t = len2 > 1e-18 ? ((p[0] - q[0]) * dx + (p[1] - q[1]) * dy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(p[0] - (q[0] + dx * t), p[1] - (q[1] + dy * t));
+  };
+  return Math.min(pointSegment(a, c, d), pointSegment(b, c, d), pointSegment(c, a, b), pointSegment(d, a, b));
+}
+
+/** 切口跨度到其它环的最近距离；防止分别从外环/孔环两侧内缩时穿过薄壁把孔填住。 */
+function crossRingClearance(rings, ringIndex, a, b) {
+  let best = Infinity;
+  for (let ri = 0; ri < rings.length; ri += 1) {
+    if (ri === ringIndex) continue;
+    const ring = rings[ri];
+    for (let i = 0; i < ring.length; i += 1) {
+      const d = segmentDistance2D(a, b, ring[i], ring[(i + 1) % ring.length]);
+      if (d < best) best = d;
+    }
+  }
+  return best;
+}
+
 /**
  * 环边指向**材料内部**的单位法线。
  *
@@ -358,8 +392,12 @@ export function buildHingeCutRings(rings, thickness, options = {}) {
       }
       return limit;
     };
-    const inset0 = limitFor(outer0, best.u0 <= CUT_U_EPS, false);
-    const inset1 = limitFor(outer1, false, best.u1 >= 1 - CUT_U_EPS);
+    const clearance = crossRingClearance(prepared, best.ring, outer0, outer1);
+    // 从两侧同时倒角的薄壁，如果各自只按本环的 1/2 距离钳制，仍可能在中线相交；
+    // 用 0.45 留一条缝，避免孔环越过外环后被 earcut 当成独立外轮廓，把孔填住。
+    const crossLimit = Number.isFinite(clearance) ? Math.max(0, clearance * 0.45) : Infinity;
+    const inset0 = Math.min(limitFor(outer0, best.u0 <= CUT_U_EPS, false), crossLimit);
+    const inset1 = Math.min(limitFor(outer1, false, best.u1 >= 1 - CUT_U_EPS), crossLimit);
     cutsByRing[best.ring].push({
       edge: best.edge,
       u0: best.u0,

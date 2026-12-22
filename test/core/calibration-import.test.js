@@ -43,6 +43,44 @@ test('老项目（校准过但没有比例字段）标记 calibrationScaleUnknow
   assert.equal(restored.calibrationScaleUnknown, true);
 });
 
+test('老项目的比例未知标记会保存并重新加载保留', () => {
+  const store = calibratedStore(0.5);
+  const legacy = JSON.parse(JSON.stringify(serializeState(store.get())));
+  delete legacy.calibrationScale;
+  const old = createStore({ initialState: deserializeState(legacy) });
+  assert.equal(old.get().calibrationScaleUnknown, true);
+  const saved = JSON.parse(JSON.stringify(serializeState(old.get())));
+  assert.equal(saved.calibrationScaleUnknown, true, '保存时应写入未知标记');
+  const round = deserializeState(saved);
+  assert.equal(round.calibrationScaleUnknown, true, '重新加载后未知标记应保留');
+  assert.equal(round.calibrationScale, 1);
+});
+
+test('老项目另存后仍保留比例未知标记', async () => {
+  const store = calibratedStore(0.5);
+  const legacy = JSON.parse(JSON.stringify(serializeState(store.get())));
+  delete legacy.calibrationScale;
+  const old = createStore({ initialState: deserializeState(legacy) });
+  const created = [];
+  const persistence = {
+    kind: 'http',
+    getProjectId: () => 'old',
+    getProjectName: () => '旧项目',
+    getRevision: () => 1,
+    save: async () => ({ project: { id: 'old' } }),
+    createProject: async (data, name) => {
+      created.push({ data, name });
+      return { id: 'copy-unknown', name, revision: 1 };
+    },
+  };
+  const source = createStore({ initialState: old.get(), persistence });
+  const result = await source.actions.duplicateProjectAs('旧项目副本');
+  assert.equal(result.ok, true);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].data.calibrationScaleUnknown, true, '另存文件不能丢失未知标记');
+  assert.equal(created[0].data.calibrationScale, 1);
+});
+
 test('老项目重新校准后仍标记比例未知（历史比例无法反推）', () => {
   const store = calibratedStore(0.5);
   const legacy = JSON.parse(JSON.stringify(serializeState(store.get())));

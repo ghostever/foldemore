@@ -29,6 +29,7 @@
  */
 
 import { isPartVisibleInTree } from '../core/model.js';
+import { tr } from './messages.js';
 
 /** 顶点吸附阈值：屏幕像素（§5 规定 10px） */
 const SNAP_PX = 10;
@@ -149,6 +150,19 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
     return true;
   }
 
+  /** 网格吸附：固定 state.gridStep，优先级低于零件/参考吸附；Alt 或总吸附关闭时由调用方跳过。 */
+  function gridSnapPoint(raw, state) {
+    if (!raw || !state || state.showGrid === false || state.gridSnap === false) return null;
+    const step = Number(state.gridStep);
+    if (!Number.isFinite(step) || step <= 0) return null;
+    const gx = Math.round(raw[0] / step) * step;
+    const gy = Math.round(raw[1] / step) * step;
+    const ppw = pixelsPerWorld();
+    if (ppw > 0 && worldDist(raw, [gx, gy]) * ppw > SNAP_PX) return null;
+    const clean = (v) => (Math.abs(v) < 1e-9 ? 0 : Number(v.toFixed(9)));
+    return [clean(gx), clean(gy)];
+  }
+
   /**
    * 解析绘制模式下的指针：世界坐标 + 吸附顶点。
    * @returns {{ point: [number, number] | null, vertexId: string | null }}
@@ -161,36 +175,40 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
       ? false
       : (typeof getDrawSnap === 'function' ? getDrawSnap() !== false : true);
 
-    if (!snapEnabled || state.showGuides === false) return { point: raw, vertexId: null, snapType: null };
+    if (!snapEnabled) return { point: raw, vertexId: null, snapType: null };
 
-    if (pick && pick.kind === 'vertex' && pick.vertexId && state.vertices) {
-      const vert = state.vertices[pick.vertexId];
-      if (vert && isVec2(vert.pos)) {
-        const snapped = [vert.pos[0], vert.pos[1]];
-        // 指针不在 z=0 平面上时无法比较屏幕距离，直接采用顶点坐标（等价于强制吸附）。
-        if (!raw) return { point: snapped, vertexId: pick.vertexId, snapType: 'vertex' };
-        if (withinSnapPx(ev, raw, snapped)) return { point: snapped, vertexId: pick.vertexId, snapType: 'vertex' };
+    if (state.showGuides !== false) {
+      if (pick && pick.kind === 'vertex' && pick.vertexId && state.vertices) {
+        const vert = state.vertices[pick.vertexId];
+        if (vert && isVec2(vert.pos)) {
+          const snapped = [vert.pos[0], vert.pos[1]];
+          // 指针不在 z=0 平面上时无法比较屏幕距离，直接采用顶点坐标（等价于强制吸附）。
+          if (!raw) return { point: snapped, vertexId: pick.vertexId, snapType: 'vertex' };
+          if (withinSnapPx(ev, raw, snapped)) return { point: snapped, vertexId: pick.vertexId, snapType: 'vertex' };
+        }
       }
-    }
-    // 参考边投影吸附：只落在边上，不切分参考线、不取整条边。
-    // 指针压在草稿几何上时不吸附参考边（与点击优先级一致：草稿点/线段优先）。
-    const overDraft = raw ? (nearestDraftPointAt(ev, state) || nearestDraftSegmentAt(ev, state)) : null;
-    if (raw && !overDraft) {
-      const edge = nearestGuideEdgeAt(ev, state, SNAP_PX);
-      if (edge) {
-        const seg = state.lineSegs[edge.id];
-        const va = seg && state.vertices[seg.a];
-        const vb = seg && state.vertices[seg.b];
-        if (va && vb && isVec2(va.pos) && isVec2(vb.pos)) {
-          return {
-            point: projectionOnSegment(raw, va.pos, vb.pos),
-            vertexId: null,
-            edgeId: edge.id,
-            snapType: 'edge',
-          };
+      // 参考边投影吸附：只落在边上，不切分参考线、不取整条边。
+      // 指针压在草稿几何上时不吸附参考边（与点击优先级一致：草稿点/线段优先）。
+      const overDraft = raw ? (nearestDraftPointAt(ev, state) || nearestDraftSegmentAt(ev, state)) : null;
+      if (raw && !overDraft) {
+        const edge = nearestGuideEdgeAt(ev, state, SNAP_PX);
+        if (edge) {
+          const seg = state.lineSegs[edge.id];
+          const va = seg && state.vertices[seg.a];
+          const vb = seg && state.vertices[seg.b];
+          if (va && vb && isVec2(va.pos) && isVec2(vb.pos)) {
+            return {
+              point: projectionOnSegment(raw, va.pos, vb.pos),
+              vertexId: null,
+              edgeId: edge.id,
+              snapType: 'edge',
+            };
+          }
         }
       }
     }
+    const grid = raw ? gridSnapPoint(raw, state) : null;
+    if (grid) return { point: grid, vertexId: null, snapType: 'grid' };
     return { point: raw, vertexId: null, snapType: null };
   }
 
@@ -351,6 +369,9 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
     // 保证停在边线附近也能吸附，并把吸附对象交给 SVG 做橙色反馈。
     const searched = nearestMeasureSnap(raw, state);
     if (searched) return searched;
+
+    const grid = raw ? gridSnapPoint(raw, state) : null;
+    if (grid) return { point: grid, vertexId: null, snapType: 'grid' };
 
     return { point: raw, vertexId: null, snapType: null };
   }
@@ -769,7 +790,7 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
       const result = a.moveEditPoints(entries, { history: !info.historyUsed, historyGroup: info.group });
       info.historyUsed = true;
       if ((!result || !result.ok) && typeof a.setToast === 'function') {
-        a.setToast('整线拖动失败：' + info.origins.map((item) => item.descriptor && item.descriptor.kind).join(','));
+        a.setToast(tr('整线拖动失败：') + info.origins.map((item) => item.descriptor && item.descriptor.kind).join(','));
       }
     } else {
       entries.forEach((entry, index) => {
@@ -936,6 +957,26 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
     pushHover(null);
   }
 
+  /** 跟随模式点击（图纸阶段）：点目标建立跟随，空白取消。 */
+  function handleFollowClick(ev) {
+    const state = getState();
+    if (state.view !== '2d') return;
+    const partId = partIdFromPick(pickAt(ev), state);
+    const a = actions();
+    if (typeof a.followSelectionTo === 'function') a.followSelectionTo(partId || null);
+    pushHover(null);
+  }
+
+  /** 装配模式点击：交给 store 处理选子件 / 点父件 / 空白。 */
+  function handleAssembleClick(ev) {
+    const state = getState();
+    if (state.view === '3d') return;
+    const partId = partIdFromPick(pickAt(ev), state);
+    const a = actions();
+    if (typeof a.assembleClick === 'function') a.assembleClick(partId);
+    pushHover(null);
+  }
+
   /** 尺寸校准：点击两个点（可吸附顶点），坐标写入 store，第二点后 UI 弹窗。 */
   function handleCalibrationClick(ev) {
     const { point, vertexId } = resolveDrawPointer(ev);
@@ -979,6 +1020,12 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
         break;
       case 'bindParent':
         handleBindClick(ev);
+        break;
+      case 'assemble':
+        handleAssembleClick(ev);
+        break;
+      case 'followTarget':
+        handleFollowClick(ev);
         break;
       case 'calibrate':
         handleCalibrationClick(ev);
@@ -1416,7 +1463,8 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
     // 参考层可被「显示参考线」开关整层隐藏；隐藏时不参与吸附，零件之间始终互相吸附。
     const includeGuides = state.showGuides !== false;
     const snap = nearestEditSnap(raw, state, excludePartId, includeGuides);
-    return snap && snap.point ? snap.point : raw;
+    if (snap && snap.point) return snap.point;
+    return gridSnapPoint(raw, state) || raw;
   }
 
   function finishEditDrag() {
@@ -1827,7 +1875,7 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
       if (getState().view === '2d') updatePickDraftHover(ev);
     } else if (mode === 'erase') {
       if (getState().view === '2d') updateDraftEditHover(ev, { allowInsert: false });
-    } else if (mode === 'assignHinge' || mode === 'bindParent') updateHover(ev);
+    } else if (mode === 'assignHinge' || mode === 'bindParent' || mode === 'assemble' || mode === 'followTarget') updateHover(ev);
     // fold：2D 不处理。
   }
 
@@ -1990,7 +2038,7 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
         // 先确认这条边确实有闭环，避免把第一次单击的边 undo 掉却拿不到闭环。
         const cycle = typeof a.previewGuideCycle === 'function' ? a.previewGuideCycle(edge.id) : null;
         if (!cycle || cycle.ok === false) {
-          a.setToast?.('该边不在任何闭环中');
+          a.setToast?.(tr('该边不在任何闭环中'));
           return;
         }
         // 回滚第一次单击留下的单边/插点，让闭环从干净状态开始。
@@ -2022,87 +2070,22 @@ export function createInteract2D({ scene, store, getDrawSnap } = {}) {
 
   function onKeyDown(ev) {
     if (destroyed || isEditableTarget(ev.target)) return;
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      // 先取消本地手势，再由 store 按“橡皮筋/已取点/编辑选中/工具”逐层弹出。
+      onPointerAbort();
+      resetDrawTracking();
+      clearDrawPreview();
+      const a = actions();
+      if (typeof a.escapeActiveTool === 'function') a.escapeActiveTool();
+      return;
+    }
     const mode = getState().mode;
-    if (mode === 'measure' && ev.key === 'Escape') {
-      ev.preventDefault();
-      const a = actions();
-      if (typeof a.cancelMeasure === 'function') a.cancelMeasure();
-      return;
-    }
-    if (mode === 'calibrate' && ev.key === 'Escape') {
-      ev.preventDefault();
-      const a = actions();
-      if (typeof a.cancelCalibration === 'function') a.cancelCalibration();
-      return;
-    }
-    if (mode === 'selectPoints' && ev.key === 'Escape') {
-      ev.preventDefault();
-      const current = getState();
-      const a = actions();
-      // 取里也可能有一条正在拼的链：Esc 先结束它（保留落点），再按一次退出。
-      if (current.drawPoints && current.drawPoints.length > 0) {
-        if (typeof a.endDrawChain === 'function') a.endDrawChain();
-        resetDrawTracking();
-        clearDrawPreview();
-        return;
-      }
-      const hasLegacy =
-        (current.selectedGuideVertexIds && current.selectedGuideVertexIds.length > 0) ||
-        (current.selectedGuideEdgeIds && current.selectedGuideEdgeIds.length > 0) ||
-        (current.excludedGuideEdgeIds && current.excludedGuideEdgeIds.length > 0) ||
-        !!current.guideSelectionStatus;
-      if (hasLegacy && typeof a.clearGuideSelection === 'function') {
-        a.clearGuideSelection();
-        return;
-      }
-      if (typeof a.setMode === 'function') a.setMode('select');
-      return;
-    }
-    if (mode === 'edit' && ev.key === 'Escape') {
-      ev.preventDefault();
-      const a = actions();
-      if (typeof a.clearEditSelection === 'function') a.clearEditSelection();
-      if (typeof a.setMode === 'function') a.setMode('select');
-      return;
-    }
-    if ((mode === 'assignHinge' || mode === 'bindParent') && ev.key === 'Escape') {
-      ev.preventDefault();
-      const a = actions();
-      if (mode === 'bindParent' && typeof a.cancelBind === 'function') {
-        a.cancelBind();
-      } else if (typeof a.setMode === 'function') {
-        a.setMode('select');
-      }
-      return;
-    }
     if (mode !== 'draw') return;
-    if (ev.isComposing) return; // 输入法组合中不劫持 Enter
+    if (ev.isComposing) return; // 输入法组合时不劫持 Enter
     if (ev.key === 'Enter') {
       ev.preventDefault();
       if (ev.ctrlKey || ev.metaKey) commitDrawings();
-      return;
-    }
-    if (ev.key === 'Escape') {
-      ev.preventDefault();
-      const current = getState();
-      const a = actions();
-      if (current.drawPoints && current.drawPoints.length > 0) {
-        // Esc = 结束当前链，保留已落点（不再删除）；下一次点击从别处开始新链。
-        if (typeof a.endDrawChain === 'function') a.endDrawChain();
-        else cancelDraw();
-        resetDrawTracking();
-        clearDrawPreview();
-        return;
-      }
-      const hasGuide =
-        (current.selectedGuideVertexIds && current.selectedGuideVertexIds.length > 0) ||
-        (current.selectedGuideEdgeIds && current.selectedGuideEdgeIds.length > 0);
-      if (hasGuide && typeof a.clearGuideSelection === 'function') {
-        a.clearGuideSelection();
-        return;
-      }
-      // 草稿和参考选取都空了：Esc 回到静息态（不再需要顶栏「选择」按钮）。
-      if (typeof a.setMode === 'function') a.setMode('select');
     }
   }
 

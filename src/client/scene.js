@@ -98,6 +98,7 @@ import { turnAngleDeg } from '../core/geom.js';
 import { buildHingeCutRings, buildSheetGeometry, buildThicknessGeometry, SHEET_OFFSET } from '../core/thickness.js';
 import { nearestVertex, nearestEdge, pointInRing } from '../core/geom.js';
 import { sampleTimeline } from '../core/timeline.js';
+import { tr } from './messages.js';
 
 /* ============================== 常量 ============================== */
 
@@ -152,6 +153,9 @@ const ZOOM_SPEED = 0.0015; // exp 缩放系数
 const CLICK_MOVE_PX = 4; // 小于该位移视为“点击”
 const DEFAULT_HALF_HEIGHT = 200; // 空场景 2D 视野半高
 const DEFAULT_RADIUS_3D = 400; // 空场景 3D 相机距离
+const DEFAULT_CAMERA_FOV = 50;
+const MIN_CAMERA_FOV = 10;
+const MAX_CAMERA_FOV = 120;
 
 const EDGE_WIDTH_DEFAULT = 2; // 边线屏幕像素宽度默认值
 const EDGE_WIDTH_MIN = 1;
@@ -165,6 +169,11 @@ const GRID_MINOR_COLOR = 0x76839c;
 const GRID_MAJOR_COLOR = 0x53617d;
 const GRID_MINOR_OPACITY = 0.20;
 const GRID_MAJOR_OPACITY = 0.34;
+// 图纸模式专用：主格线 + 小格点，和 3D 地面网格完全分开。
+const GRID_2D_MINOR_COLOR = 0xc2cbd7;
+const GRID_2D_MAJOR_COLOR = 0xa3aebf;
+const GRID_2D_MINOR_OPACITY = 0.22;
+const GRID_2D_MAJOR_OPACITY = 0.42;
 const GRID_MAX_LINES = 120; // 单方向最大格数，避免极端缩放时炸几何
 const GRID_AXIS_X_COLOR = 0xd9534f;
 const GRID_AXIS_Y_COLOR = 0x3fae6a;
@@ -173,6 +182,7 @@ const GRID_AXIS_Y_COLOR = 0x3fae6a;
 const AXIS_GIZMO_PX = 112;
 const AXIS_GIZMO_RADIUS = 36;
 const AXIS_COLORS = { x: '#d8516b', y: '#6b9e4f', z: '#4f8bd6' };
+const AXIS_LIGHT_COLORS = { x: '#F4D3D9', y: '#DDEBD4', z: '#D7E5F5' };
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 // 2D 图纸模式变换手柄（像素尺寸恒定）
@@ -225,11 +235,13 @@ const FREE_GUIDE_OPACITY = 0.7;
 const DRAFT_COLOR = 0x0057ff; // 描线草稿：高对比亮蓝，并配合 3.5px SVG 描边
 const DRAFT_RENDER_ORDER = 40;
 
-// 2D 父子关系箭头（洋红 SVG 覆盖层）
-const PARENT_LINK_COLOR = '#ff5cf0';
-const PARENT_LINK_WIDTH = 2;
-const PARENT_LINK_ARROW_PX = 9;
-const PARENT_LINK_TAIL_PX = 7; // 箭头后方固定像素短尾，便于识别方向
+// 装配骨骼图示（选中件的局部骨架）：父链蓝灰虚线 + 子骨蓝色锥形 + 红色关节
+const PARENT_LINK_COLOR = '#7C8FA6';
+const PARENT_LINK_WIDTH = 1.5;
+const BONE_COLOR = '#1E88E5';
+const BONE_STROKE = '#FDFBF7';
+const JOINT_COLOR = '#FF2222';
+const FOLLOW_COLOR = '#0097A7';
 const PARENT_LINK_RENDER_ORDER = 3; // 覆盖层 z-index（transform gizmo 为 4）
 
 /* ============================== 文件内工具 ============================== */
@@ -345,6 +357,10 @@ export function createScene({
   let initPromiseRef = null; // renderer.init() 的 Promise（dispose 时据此安全释放）
 
   let currentState = null; // 最近一次 sync 的快照（只读）
+  let stageRootIdsOverride = null; // 步骤编辑：仅显示这些根装配组（null = 不限制）
+  let timelineVisibilityOverride = null; // 时间轴/步骤预览的根组可见性映射（null = 使用 state）
+  let timelineOpacityOverride = null; // 时间轴/步骤预览的根组透明度映射
+  let backdropColor = '#E7E5E1'; // 3D 实时背景色；渲染器内部不透明 clear，避免透明 canvas 二次预乘提亮
   let alignMode = false; // 对齐面板的选面模式
   let alignHover = null; // { partId, face }
   let alignFirstFace = null;
@@ -385,6 +401,18 @@ export function createScene({
   canvas.style.touchAction = 'none';
   canvas.style.outline = 'none';
   container.appendChild(canvas);
+
+  // 2D 网格用独立的 HTML canvas 画（屏幕空间、像素对齐），避免 WebGL 1px
+  // 线段在亚像素平移/缩放下明暗不一和闪烁；放在 WebGL canvas 下面。
+  const gridCanvas = document.createElement('canvas');
+  gridCanvas.className = 'pfd-grid-canvas';
+  gridCanvas.setAttribute('aria-hidden', 'true');
+  gridCanvas.style.cssText =
+    'position:absolute;inset:0;display:block;width:100%;height:100%;pointer-events:none;';
+  container.insertBefore(gridCanvas, canvas);
+  const gridCtx = gridCanvas.getContext ? gridCanvas.getContext('2d') : null;
+  let gridCanvasW = 0;
+  let gridCanvasH = 0;
 
   let errorEl = null;
 
@@ -502,12 +530,30 @@ export function createScene({
     return mat;
   }
 
+  /** 把当前渲染器背景设为 3D 页面背景或指定的导出背景；null 保留透明 alpha。 */
+  function applyRendererBackground(background = undefined) {
+    if (!renderer) return;
+    try {
+      if (background === null || background === 'transparent') {
+        renderer.setClearColor(new THREE.Color(0x000000), 0);
+        return;
+      }
+      const color = typeof background === 'string' && background.trim() ? background.trim() : backdropColor;
+      renderer.setClearColor(new THREE.Color(color), 1);
+    } catch { /* 忽略无效颜色 */ }
+  }
+
+  function applyLiveBackground() {
+    if (currentView === '3d') applyRendererBackground(backdropColor);
+    else applyRendererBackground(null);
+  }
+
   /* ---------------------------- 相机 ---------------------------- */
 
   const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.05, 1000);
   ortho.position.set(0, 0, 10);
 
-  const persp = new THREE.PerspectiveCamera(50, 1, 0.1, 100000);
+  const persp = new THREE.PerspectiveCamera(DEFAULT_CAMERA_FOV, 1, 0.1, 100000);
   persp.position.set(0, 0, 1000);
   persp.up.set(0, 0, 1); // Z-up：3D 视图 +Z 为空间中“上”
   // 轴正视角使用的 3D 正交相机；与 2D 图纸正交相机分开。
@@ -543,6 +589,11 @@ export function createScene({
   /** @type {Map<string, any>} */
   const partRecords = new Map();
   let timelineHighlightRootId = null;
+  let captureClean = false;
+  let captureRendering = false;
+  let captureRenderTarget = null;
+  let captureRenderTargetW = 0;
+  let captureRenderTargetH = 0;
   let timelineHighlightHelper = null;
   let partOrder = []; // 当前 partOrder（已过滤掉不存在的零件）
 
@@ -855,6 +906,27 @@ export function createScene({
   gridMinor.frustumCulled = false;
   gridMajor.frustumCulled = false;
 
+  const grid2DMinorMat = new THREE.LineBasicMaterial({
+    color: GRID_2D_MINOR_COLOR,
+    transparent: true,
+    opacity: GRID_2D_MINOR_OPACITY,
+    depthTest: true,
+    depthWrite: false,
+  });
+  const grid2DMajorMat = new THREE.LineBasicMaterial({
+    color: GRID_2D_MAJOR_COLOR,
+    transparent: true,
+    opacity: GRID_2D_MAJOR_OPACITY,
+    depthTest: true,
+    depthWrite: false,
+  });
+  const gridMinor2D = new THREE.LineSegments(new THREE.BufferGeometry(), grid2DMinorMat);
+  const gridMajor2D = new THREE.LineSegments(new THREE.BufferGeometry(), grid2DMajorMat);
+  gridMinor2D.renderOrder = -21;
+  gridMajor2D.renderOrder = -20;
+  gridMinor2D.frustumCulled = false;
+  gridMajor2D.frustumCulled = false;
+
   // 地板中心 + X/Y 轴：只跟随网格显示，且只在 3D 装配/动画中显示。
   const gridAxes = new THREE.Group();
   gridAxes.name = 'grid-axes';
@@ -895,7 +967,7 @@ export function createScene({
   gridCenter.renderOrder = 2;
   gridAxes.add(gridXAxis, gridYAxis, gridCenter, gridCenterDot);
   gridAxes.visible = false;
-  gridGroup.add(gridMinor, gridMajor, gridAxes);
+  gridGroup.add(gridMinor, gridMajor, gridMinor2D, gridMajor2D, gridAxes);
   gridGroup.visible = false;
   scene.add(gridGroup);
 
@@ -1225,7 +1297,8 @@ export function createScene({
    *   但仍低于铰链线（999）与 DOM 手柄/草图层，保证编辑提示不被吞掉。
    */
   function applyReferenceLayerOrder(state) {
-    const onTop = currentView !== '3d' && !!state && state.referenceOnTop === true;
+    // 参考图编辑/调整期间临时置顶，不改 referenceOnTop 持久值。
+    const onTop = currentView !== '3d' && !!state && (state.referenceOnTop === true || state.referenceEdit === true);
     if (referenceLayerOnTop === onTop) return;
     referenceLayerOnTop = onTop;
     referenceMesh.renderOrder = onTop ? REFERENCE_TOP_RENDER_ORDER : REFERENCE_IMG_RENDER_ORDER;
@@ -1956,15 +2029,198 @@ export function createScene({
     return geom;
   }
 
+  function hideGridCanvas() {
+    if (!gridCanvas) return;
+    gridCanvas.style.display = 'none';
+    if (gridCtx) {
+      try {
+        gridCtx.setTransform(1, 0, 0, 1, 0, 0);
+        gridCtx.clearRect(0, 0, gridCanvas.width, gridCanvas.height);
+      } catch {
+        /* 忽略 */
+      }
+    }
+  }
+
+  /**
+   * 图纸网格：HTML canvas 屏幕空间绘制。线条按像素取整，保证平移/缩放时
+   * 同一层级的线颜色一致，不会出现 WebGL 1px 线的深浅闪烁。
+   */
+  function draw2DGridCanvas(state) {
+    if (!gridCanvas || !gridCtx) return;
+    if (currentView !== '2d' || !state || state.showGrid === false) {
+      hideGridCanvas();
+      return;
+    }
+    const aspect = size.w > 0 && size.h > 0 ? size.w / size.h : 1;
+    const halfH = Math.max(1e-4, cam2.halfH);
+    const halfW = halfH * aspect;
+    const ppu = size.h / (halfH * 2);
+    const step = Number.isFinite(Number(state.gridStep)) && Number(state.gridStep) > 0
+      ? Number(state.gridStep)
+      : 10;
+    let displayStep = step;
+    for (let i = 0; i < 12 && displayStep * ppu < 7; i += 1) displayStep *= 5;
+    const x0 = Math.floor((cam2.cx - halfW) / displayStep) * displayStep;
+    const x1 = Math.ceil((cam2.cx + halfW) / displayStep) * displayStep;
+    const y0 = Math.floor((cam2.cy - halfH) / displayStep) * displayStep;
+    const y1 = Math.ceil((cam2.cy + halfH) / displayStep) * displayStep;
+
+    const pixelW = Math.max(1, Math.round(size.w * dpr));
+    const pixelH = Math.max(1, Math.round(size.h * dpr));
+    if (gridCanvasW !== pixelW || gridCanvasH !== pixelH) {
+      gridCanvas.width = pixelW;
+      gridCanvas.height = pixelH;
+      gridCanvasW = pixelW;
+      gridCanvasH = pixelH;
+    }
+    gridCanvas.style.display = 'block';
+    gridCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    gridCtx.clearRect(0, 0, size.w, size.h);
+    gridCtx.lineWidth = 1;
+    gridCtx.imageSmoothingEnabled = false;
+
+    const toScreenX = (wx) => size.w / 2 + (wx - cam2.cx) * ppu;
+    const toScreenY = (wy) => size.h / 2 - (wy - cam2.cy) * ppu;
+    const crisp = (value) => Math.round(value) + 0.5;
+    const isMajor = (value) => Math.round(value / displayStep) % 5 === 0;
+
+    gridCtx.strokeStyle = '#c2cbd7';
+    gridCtx.globalAlpha = 0.22;
+    gridCtx.beginPath();
+    for (let x = x0; x <= x1 + 1e-9; x += displayStep) {
+      if (isMajor(x)) continue;
+      const sx = crisp(toScreenX(x));
+      if (sx < -1 || sx > size.w + 1) continue;
+      gridCtx.moveTo(sx, 0);
+      gridCtx.lineTo(sx, size.h);
+    }
+    for (let y = y0; y <= y1 + 1e-9; y += displayStep) {
+      if (isMajor(y)) continue;
+      const sy = crisp(toScreenY(y));
+      if (sy < -1 || sy > size.h + 1) continue;
+      gridCtx.moveTo(0, sy);
+      gridCtx.lineTo(size.w, sy);
+    }
+    gridCtx.stroke();
+
+    gridCtx.strokeStyle = '#a3aebf';
+    gridCtx.globalAlpha = 0.42;
+    const majorStep = displayStep * 5;
+    const mx0 = Math.ceil(x0 / majorStep) * majorStep;
+    const my0 = Math.ceil(y0 / majorStep) * majorStep;
+    gridCtx.beginPath();
+    for (let x = mx0; x <= x1 + 1e-9; x += majorStep) {
+      const sx = crisp(toScreenX(x));
+      if (sx < -1 || sx > size.w + 1) continue;
+      gridCtx.moveTo(sx, 0);
+      gridCtx.lineTo(sx, size.h);
+    }
+    for (let y = my0; y <= y1 + 1e-9; y += majorStep) {
+      const sy = crisp(toScreenY(y));
+      if (sy < -1 || sy > size.h + 1) continue;
+      gridCtx.moveTo(0, sy);
+      gridCtx.lineTo(size.w, sy);
+    }
+    gridCtx.stroke();
+    gridCtx.globalAlpha = 1;
+  }
+
+  /**
+   * 图纸网格：固定吸附间距 + 相机感知的无限延伸。
+   * 显示用步长可以为了避免过密而按 5 倍合并，但吸附间距始终是 state.gridStep。
+   */
+  function update2DGrid(state) {
+    const aspect = size.w > 0 && size.h > 0 ? size.w / size.h : 1;
+    const halfH = Math.max(1e-4, cam2.halfH);
+    const halfW = halfH * aspect;
+    const step = Number.isFinite(Number(state && state.gridStep)) && Number(state.gridStep) > 0
+      ? Number(state.gridStep)
+      : 10;
+    const ppu = size.h > 0 ? size.h / (halfH * 2) : 1;
+    let displayStep = step;
+    for (let i = 0; i < 12 && displayStep * ppu < 7; i += 1) displayStep *= 5;
+    let x0 = 0;
+    let x1 = 0;
+    let y0 = 0;
+    let y1 = 0;
+    let cols = 0;
+    let rows = 0;
+    for (let i = 0; i < 12; i += 1) {
+      x0 = Math.floor((cam2.cx - halfW) / displayStep) * displayStep;
+      x1 = Math.ceil((cam2.cx + halfW) / displayStep) * displayStep;
+      y0 = Math.floor((cam2.cy - halfH) / displayStep) * displayStep;
+      y1 = Math.ceil((cam2.cy + halfH) / displayStep) * displayStep;
+      cols = Math.round((x1 - x0) / displayStep) + 1;
+      rows = Math.round((y1 - y0) / displayStep) + 1;
+      if (cols * rows <= 60000) break;
+      displayStep *= 5;
+    }
+    const key = [
+      '2d',
+      size.w,
+      size.h,
+      cam2.cx.toFixed(5),
+      cam2.cy.toFixed(5),
+      halfH.toFixed(5),
+      step,
+      displayStep,
+    ].join('|');
+    if (key === gridKey) return;
+    gridKey = key;
+    gridRebuildCount += 1;
+
+    const z = -0.001;
+    const minor = [];
+    // 主格线单独画，不能再进 minor：两批半透明线完全重叠会叠色，
+    // 且在拖动/缩放时 line 光栅对齐变化会表现为闪烁、深浅不定。
+    const isMajorGridLine = (value) => Math.round(value / displayStep) % 5 === 0;
+    for (let x = x0; x <= x1 + 1e-9; x += displayStep) {
+      if (!isMajorGridLine(x)) minor.push(x, y0, z, x, y1, z);
+    }
+    for (let y = y0; y <= y1 + 1e-9; y += displayStep) {
+      if (!isMajorGridLine(y)) minor.push(x0, y, z, x1, y, z);
+    }
+    setGeometry(gridMinor2D, lineGeometryFromArray(minor));
+
+    const majorStep = displayStep * 5;
+    const major = [];
+    const mx0 = Math.ceil(x0 / majorStep) * majorStep;
+    const my0 = Math.ceil(y0 / majorStep) * majorStep;
+    for (let x = mx0; x <= x1 + 1e-9; x += majorStep) {
+      major.push(x, y0, z, x, y1, z);
+    }
+    for (let y = my0; y <= y1 + 1e-9; y += majorStep) {
+      major.push(x0, y, z, x1, y, z);
+    }
+    setGeometry(gridMajor2D, lineGeometryFromArray(major));
+
+    gridMinor.visible = false;
+    gridMajor.visible = false;
+    gridMinor2D.visible = true;
+    gridMajor2D.visible = true;
+  }
+
   /** sync 时更新网格显隐与自适应尺寸（不参与拾取，位于 z=0 平面、零件下方） */
   function updateGrid(state) {
     const show = !state || state.showGrid !== false;
+    if (currentView === '2d') {
+      gridGroup.visible = false;
+      draw2DGridCanvas(show ? (state || {}) : null);
+      return;
+    }
+    hideGridCanvas();
     gridGroup.visible = !!show;
-    gridAxes.visible = !!show && currentView === '3d';
     if (!show) return;
+    gridAxes.visible = true;
+    gridMinor2D.visible = false;
+    gridMajor2D.visible = false;
+    gridMinor.visible = true;
+    gridMajor.visible = true;
     const { step, count, radius, hasVertex } = gridLayout(state);
     // key 只包含顶点包围盒派生的量：折叠/厚度/相机变化不会改变 key
     const key = [
+      '3d',
       step,
       count,
       hasVertex ? Math.round(radius * 1e4) / 1e4 : 'default',
@@ -2006,6 +2262,7 @@ export function createScene({
 
   let axisOverlay = null;
   let axisSvg = null;
+  let axisObserver = null;
   let draftSvg = null;
   let draftSvgSig = '';
   let measureSvg = null;
@@ -2015,6 +2272,7 @@ export function createScene({
   const _axisV = new THREE.Vector3();
 
   let viewTween = null;
+  let viewAxisTarget = null;
 
   function cancelViewTween() {
     if (!viewTween) return;
@@ -2052,10 +2310,36 @@ export function createScene({
   }
 
   /** 点击轴端圆圈：平滑移动到该轴正方向正对模型。 */
+  /** 当前相机是否正对某根轴，以及看到的是正方向还是反方向。 */
+  function currentAxisAlignment() {
+    if (viewTween && viewAxisTarget) return viewAxisTarget;
+    const theta = Math.atan2(Math.sin(cam3.theta), Math.cos(cam3.theta));
+    const phi = Number(cam3.phi) || 0;
+    const near = (a, b) => Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b))) < 0.03;
+    if (near(phi, Math.PI / 2)) {
+      if (near(theta, 0)) return { axis: 'x', sign: 1 };
+      if (near(theta, Math.PI)) return { axis: 'x', sign: -1 };
+      if (near(theta, Math.PI / 2)) return { axis: 'y', sign: 1 };
+      if (near(theta, -Math.PI / 2)) return { axis: 'y', sign: -1 };
+    } else if (near(theta, 0)) {
+      if (near(phi, 0)) return { axis: 'z', sign: 1 };
+      if (near(phi, Math.PI)) return { axis: 'z', sign: -1 };
+    }
+    return null;
+  }
+
+  /** 同轴再次点击时在正/反方向间切换；否则切换到该轴正方向。 */
+  function toggleViewAxis(axis) {
+    const current = currentAxisAlignment();
+    const sign = current && current.axis === axis ? -current.sign : 1;
+    setViewAxis(axis, sign);
+  }
+
   function setViewAxis(axis, sign = 1) {
     if (disposed || currentView !== '3d') return;
     cam3.ortho = true;
     const sgn = Number(sign) < 0 ? -1 : 1;
+    viewAxisTarget = { axis, sign: sgn };
     let toTheta = cam3.theta;
     let toPhi = cam3.phi;
     if (axis === 'x') {
@@ -2104,13 +2388,13 @@ export function createScene({
       const wrap = document.createElement('div');
       wrap.className = 'pfd-axis-gizmo';
       wrap.setAttribute('role', 'group');
-      wrap.setAttribute('aria-label', '轴向视图导航');
+      wrap.setAttribute('aria-label', tr('轴向视图导航'));
       wrap.style.cssText =
-        'position:absolute;top:8px;right:8px;width:' +
+        'position:absolute;top:8px;right:8px;z-index:30;width:' +
         AXIS_GIZMO_PX +
         'px;height:' +
         AXIS_GIZMO_PX +
-        'px;pointer-events:auto;z-index:6;';
+        'px;pointer-events:auto;';
       const svg = document.createElementNS(SVG_NS, 'svg');
       svg.setAttribute('width', String(AXIS_GIZMO_PX));
       svg.setAttribute('height', String(AXIS_GIZMO_PX));
@@ -2145,10 +2429,10 @@ export function createScene({
         circle.setAttribute('style', 'cursor:pointer;pointer-events:auto;');
         circle.setAttribute('tabindex', '0');
         circle.setAttribute('role', 'button');
-        circle.setAttribute('aria-label', `切换到 ${axis.toUpperCase()} 轴正视角`);
+        circle.setAttribute('aria-label', tr`切换到 ${axis.toUpperCase()} 轴正视角`);
         circle.addEventListener('click', (event) => {
           event.stopPropagation();
-          setViewAxis(axis, 1);
+          toggleViewAxis(axis);
           // 鼠标点击后移除 SVG 的默认焦点框；键盘回车仍保留可访问焦点。
           if (event.detail > 0 && typeof event.currentTarget.blur === 'function') {
             event.currentTarget.blur();
@@ -2157,7 +2441,7 @@ export function createScene({
         circle.addEventListener('keydown', (event) => {
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
-            setViewAxis(axis, 1);
+            toggleViewAxis(axis);
           }
         });
         const text = document.createElementNS(SVG_NS, 'text');
@@ -2182,6 +2466,15 @@ export function createScene({
       axisOverlay = wrap;
       axisSvg = svg;
       updateAxisGizmo();
+      // React 重渲染有时会移除场景追加的 DOM 节点；观察容器并自动补挂。
+      if (typeof MutationObserver === 'function') {
+        if (axisObserver) axisObserver.disconnect();
+        axisObserver = new MutationObserver(() => {
+          if (!axisOverlay || !container) return;
+          if (axisOverlay.parentNode !== container) container.appendChild(axisOverlay);
+        });
+        axisObserver.observe(container, { childList: true });
+      }
     } catch {
       axisOverlay = null;
       axisSvg = null;
@@ -2204,15 +2497,47 @@ export function createScene({
         items.push({ axis, vx: _axisV.x, vy: _axisV.y, vz: _axisV.z });
       }
       items.sort((a, b) => a.vz - b.vz);
+      const aligned = currentAxisAlignment();
+      // 用实际相机投影计算轴线在屏幕上的方向与透视缩短；箭头沿用该端点，
+      // 但轴端圆圈只跟随箭头终点，半径保持屏幕像素不变（不参与透视缩放）。
+      const axisOrigin = new THREE.Vector3(0, 0, 0);
+      const originNdc = axisOrigin.clone().project(cam);
+      const axisWorldLength = Math.max(1e-4, (Number(cam3.radius) || 1) * 0.35);
+      const screenPx = { x: Math.max(1, size.w) / 2, y: Math.max(1, size.h) / 2 };
+      const screens = {};
+      let maxScreenLen = 0;
+      for (const axis of ['x', 'y', 'z']) {
+        const tip = new THREE.Vector3(
+          axis === 'x' ? axisWorldLength : 0,
+          axis === 'y' ? axisWorldLength : 0,
+          axis === 'z' ? axisWorldLength : 0,
+        ).project(cam);
+        const sx = (tip.x - originNdc.x) * screenPx.x;
+        const sy = -(tip.y - originNdc.y) * screenPx.y;
+        const len = Number.isFinite(sx) && Number.isFinite(sy) ? Math.hypot(sx, sy) : 0;
+        screens[axis] = { sx, sy, len };
+        if (len > maxScreenLen) maxScreenLen = len;
+      }
       for (const item of items) {
         const parts = axisParts[item.axis];
         if (!parts) continue;
+        // 反方向视角：文字不变，只把轴端圆圈背景变浅。
+        parts.circle.setAttribute(
+          'fill',
+          aligned && aligned.axis === item.axis && aligned.sign < 0
+            ? AXIS_LIGHT_COLORS[item.axis]
+            : AXIS_COLORS[item.axis],
+        );
         const proj = Math.hypot(item.vx, item.vy);
+        const screen = screens[item.axis];
+        const screenLen = screen && maxScreenLen > 1e-6
+          ? (screen.len / maxScreenLen) * R
+          : 0;
         const opacity = item.vz >= 0 ? 1 : 0.55;
         for (const node of [parts.line, parts.arrow, parts.circle, parts.text, parts.dot]) {
           node.setAttribute('opacity', String(opacity));
         }
-        if (proj < 0.08) {
+        if (proj < 0.08 || screenLen < 1e-3) {
           // 轴几乎正对/背对相机：方向退化，圆点与标签落在中心，不做偏移。
           parts.line.setAttribute('visibility', 'hidden');
           parts.arrow.setAttribute('visibility', 'hidden');
@@ -2224,14 +2549,14 @@ export function createScene({
           parts.text.setAttribute('x', String(C));
           parts.text.setAttribute('y', String(C));
         } else {
-          // 只取视图空间投影方向，轴端始终落在固定半径圆环上：
-          // 圆圈大小、箭头长度与箭头形状不随相机透视变化。
-          const dirX = item.vx / proj;
-          const dirY = -item.vy / proj;
-          const tipX = C + dirX * (R - 9);
-          const tipY = C + dirY * (R - 9);
-          const labelX = C + dirX * R;
-          const labelY = C + dirY * R;
+          const dirX = screen.sx / screen.len;
+          const dirY = screen.sy / screen.len;
+          const labelRadius = Math.max(10, screenLen);
+          const tipRadius = Math.max(0, labelRadius - 9);
+          const tipX = C + dirX * tipRadius;
+          const tipY = C + dirY * tipRadius;
+          const labelX = C + dirX * labelRadius;
+          const labelY = C + dirY * labelRadius;
           const head = 4.5;
           const halfBase = 2.5;
           const baseX = tipX - dirX * head;
@@ -2774,14 +3099,12 @@ export function createScene({
   const parentLinkOverlay = {
     wrap: null,
     svg: null,
-    linePool: [],
-    arrowPool: [],
-    tailPool: [],
     visible: false,
     count: 0,
     segments: 0,
   };
-  let parentLinkCache = null; // { parts, vertices, lineSegs, isolateId, links }
+  let parentLinkCache = null; // { parts, vertices, lineSegs, selectedId, links }
+  let followLinkCache = null; // { parts, selectedId, links }
 
   function createParentChildOverlay() {
     if (parentLinkOverlay.wrap) return;
@@ -2803,9 +3126,6 @@ export function createScene({
       container.appendChild(wrap);
       parentLinkOverlay.wrap = wrap;
       parentLinkOverlay.svg = svg;
-      parentLinkOverlay.linePool = [];
-      parentLinkOverlay.arrowPool = [];
-      parentLinkOverlay.tailPool = [];
       updateParentChildOverlay();
     } catch {
       parentLinkOverlay.wrap = null;
@@ -2824,9 +3144,6 @@ export function createScene({
     }
     parentLinkOverlay.wrap = null;
     parentLinkOverlay.svg = null;
-    parentLinkOverlay.linePool = [];
-    parentLinkOverlay.arrowPool = [];
-    parentLinkOverlay.tailPool = [];
     parentLinkOverlay.visible = false;
     parentLinkOverlay.count = 0;
     parentLinkOverlay.segments = 0;
@@ -2869,31 +3186,47 @@ export function createScene({
     return [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2];
   }
 
-  /**
-   * 父子关系箭头：只画「当前选中零件 + 它直接父件」的单条关系；
-   * 选中父件（自身没有 parentId）时不显示任何子件箭头。
-   */
-  function collectParentChildLinks(state) {
-    const out = [];
-    if (!state) return out;
-    const parts = state.parts || {};
+  /** 当前局部骨架涉及的铰链零件：选中件自身的铰链 + 直接子件的铰链 */
+  function localHingePartIds(state) {
+    const out = new Set();
+    if (!state || !state.parts) return out;
     const selectedId = state.selectedPartId || null;
-    if (!selectedId) return out;
-    const child = parts[selectedId];
-    if (!child) return out;
-    const parentId = typeof child.parentId === 'string' ? child.parentId : null;
-    if (!parentId || !parts[parentId]) return out;
-    if (!partEffectiveVisible(state, selectedId) || !partEffectiveVisible(state, parentId)) return out;
-    const parentCenter = partOuterCenterFlat(parts[parentId]);
-    const childCenter = partOuterCenterFlat(child);
-    if (!parentCenter || !childCenter) return out;
-    out.push({
-      parentId,
-      childId: selectedId,
-      parentCenter,
-      childCenter,
-      hingeMid: hingeMidFlat(child, state),
-    });
+    const selected = selectedId ? state.parts[selectedId] : null;
+    if (!selected) return out;
+    if (selected.parentId && selected.hingeEdgeId) out.add(selected.id);
+    for (const part of Object.values(state.parts)) {
+      if (part && part.parentId === selected.id && part.hingeEdgeId) out.add(part.id);
+    }
+    return out;
+  }
+
+  /**
+   * 局部骨骼链接：
+   * - 选中件有父件：父件 → 选中件的关节（父链）+ 关节 → 选中件中心（子骨）；
+   * - 选中件是父件：选中件 → 每个直接子件的关节 + 每个子件的骨。
+   */
+  function collectBoneLinks(state) {
+    const out = [];
+    if (!state || !state.parts) return out;
+    const parts = state.parts;
+    const selectedId = state.selectedPartId || null;
+    const selected = selectedId ? parts[selectedId] : null;
+    if (!selected) return out;
+    const push = (parentId, childId) => {
+      const parent = parts[parentId];
+      const child = parts[childId];
+      if (!parent || !child || !child.hingeEdgeId) return;
+      if (!partEffectiveVisible(state, parentId) || !partEffectiveVisible(state, childId)) return;
+      const parentCenter = partOuterCenterFlat(parent);
+      const childCenter = partOuterCenterFlat(child);
+      const joint = hingeMidFlat(child, state);
+      if (!parentCenter || !childCenter || !joint) return;
+      out.push({ parentId, childId, parentCenter, childCenter, joint });
+    };
+    if (selected.parentId) push(selected.parentId, selectedId);
+    for (const child of Object.values(parts)) {
+      if (child && child.parentId === selectedId) push(selectedId, child.id);
+    }
     return out;
   }
 
@@ -2901,75 +3234,160 @@ export function createScene({
     const parts = state ? state.parts : null;
     const vertices = state ? state.vertices : null;
     const lineSegs = state ? state.lineSegs : null;
-    const isolateId = state ? state.isolatePartId || null : null;
     const selectedId = state ? state.selectedPartId || null : null;
     if (
       !parentLinkCache ||
       parentLinkCache.parts !== parts ||
       parentLinkCache.vertices !== vertices ||
       parentLinkCache.lineSegs !== lineSegs ||
-      parentLinkCache.isolateId !== isolateId ||
       parentLinkCache.selectedId !== selectedId
     ) {
       parentLinkCache = {
         parts,
         vertices,
         lineSegs,
-        isolateId,
         selectedId,
-        links: collectParentChildLinks(state),
+        links: collectBoneLinks(state),
       };
     }
     return parentLinkCache.links;
   }
 
-  function ensureParentLinkNodes(count) {
-    const overlay = parentLinkOverlay;
-    const svg = overlay.svg;
-    if (!svg) return;
-    while (overlay.linePool.length < count) {
-      const line = document.createElementNS(SVG_NS, 'line');
-      line.setAttribute('stroke', PARENT_LINK_COLOR);
-      line.setAttribute('stroke-width', String(PARENT_LINK_WIDTH));
-      line.setAttribute('stroke-linecap', 'round');
-      line.setAttribute('pointer-events', 'none');
-      svg.appendChild(line);
-      overlay.linePool.push(line);
+  /** 跟随关系：选中跟随件显示其目标；选中目标显示所有直接跟随件（仅 3D 有意义）。 */
+  function collectFollowLinks(state) {
+    const out = [];
+    if (!state || !state.parts) return out;
+    const parts = state.parts;
+    const selectedId = state.selectedPartId || null;
+    const selected = selectedId ? parts[selectedId] : null;
+    if (!selected) return out;
+    const push = (followerId, targetId) => {
+      const follower = parts[followerId];
+      const target = parts[targetId];
+      if (!follower || !target || follower.linkKind !== 'follow' || follower.parentId !== targetId) return;
+      if (!partEffectiveVisible(state, followerId) || !partEffectiveVisible(state, targetId)) return;
+      const followerCenter = partOuterCenterFlat(follower);
+      const targetCenter = partOuterCenterFlat(target);
+      if (!followerCenter || !targetCenter) return;
+      out.push({ followerId, targetId, followerCenter, targetCenter });
+    };
+    if (selected.linkKind === 'follow' && selected.parentId) push(selectedId, selected.parentId);
+    for (const part of Object.values(parts)) {
+      if (part && part.linkKind === 'follow' && part.parentId === selectedId) push(part.id, selectedId);
     }
-    while (overlay.arrowPool.length < count) {
-      const arrow = document.createElementNS(SVG_NS, 'polygon');
-      arrow.setAttribute('fill', PARENT_LINK_COLOR);
-      arrow.setAttribute('pointer-events', 'none');
-      svg.appendChild(arrow);
-      overlay.arrowPool.push(arrow);
+    return out;
+  }
+
+  function getFollowLinks(state) {
+    const parts = state ? state.parts : null;
+    const selectedId = state ? state.selectedPartId || null : null;
+    if (!followLinkCache || followLinkCache.parts !== parts || followLinkCache.selectedId !== selectedId) {
+      followLinkCache = { parts, selectedId, links: collectFollowLinks(state) };
     }
-    while (overlay.tailPool.length < count) {
-      const tail = document.createElementNS(SVG_NS, 'line');
-      tail.setAttribute('stroke', PARENT_LINK_COLOR);
-      tail.setAttribute('stroke-width', String(PARENT_LINK_WIDTH + 1));
-      tail.setAttribute('stroke-linecap', 'round');
-      tail.setAttribute('pointer-events', 'none');
-      svg.appendChild(tail);
-      overlay.tailPool.push(tail);
+    return followLinkCache.links;
+  }
+
+  function flatCenterWorld(partId, flat) {
+    const rec = partRecords.get(partId);
+    if (!rec || !Array.isArray(flat)) return null;
+    return new THREE.Vector3(flat[0], flat[1], 0).applyMatrix4(rec.matrix);
+  }
+
+  function project3DWorld(world) {
+    if (!world) return null;
+    const projected = world.clone().project(activeCamera());
+    if (!(projected.z < 1)) return null;
+    const rect = canvas && typeof canvas.getBoundingClientRect === 'function'
+      ? canvas.getBoundingClientRect()
+      : null;
+    const w = rect && rect.width > 0 ? rect.width : size.w;
+    const h = rect && rect.height > 0 ? rect.height : size.h;
+    return { x: (projected.x * 0.5 + 0.5) * w, y: (-projected.y * 0.5 + 0.5) * h };
+  }
+
+  function projectBonePoints(link) {
+    if (currentView === '3d') {
+      const parentWorld = flatCenterWorld(link.parentId, link.parentCenter);
+      const childWorld = flatCenterWorld(link.childId, link.childCenter);
+      const childRec = partRecords.get(link.childId);
+      const hingeWorld = childRec ? hingeWorldSegment(childRec) : null;
+      const jointWorld = hingeWorld
+        ? hingeWorld.a.clone().add(hingeWorld.b).multiplyScalar(0.5)
+        : null;
+      if (!parentWorld || !childWorld || !jointWorld) return null;
+      return {
+        parent: project3DWorld(parentWorld),
+        child: project3DWorld(childWorld),
+        joint: project3DWorld(jointWorld),
+      };
     }
+    const parent = gizmoWorldToScreen(link.parentCenter[0], link.parentCenter[1]);
+    const child = gizmoWorldToScreen(link.childCenter[0], link.childCenter[1]);
+    const joint = gizmoWorldToScreen(link.joint[0], link.joint[1]);
+    return { parent, child, joint };
+  }
+
+  function projectFollowPoints(link) {
+    if (currentView === '3d') {
+      const followerWorld = flatCenterWorld(link.followerId, link.followerCenter);
+      const targetWorld = flatCenterWorld(link.targetId, link.targetCenter);
+      if (!followerWorld || !targetWorld) return null;
+      return {
+        follower: project3DWorld(followerWorld),
+        target: project3DWorld(targetWorld),
+      };
+    }
+    return {
+      follower: gizmoWorldToScreen(link.followerCenter[0], link.followerCenter[1]),
+      target: gizmoWorldToScreen(link.targetCenter[0], link.targetCenter[1]),
+    };
+  }
+
+  function svgLine(svg, a, b, stroke, width, dash, opacity) {
+    const line = document.createElementNS(SVG_NS, 'line');
+    line.setAttribute('x1', String(a.x));
+    line.setAttribute('y1', String(a.y));
+    line.setAttribute('x2', String(b.x));
+    line.setAttribute('y2', String(b.y));
+    line.setAttribute('stroke', stroke);
+    line.setAttribute('stroke-width', String(width));
+    line.setAttribute('stroke-linecap', 'round');
+    if (dash) line.setAttribute('stroke-dasharray', dash);
+    if (opacity !== undefined) line.setAttribute('stroke-opacity', String(opacity));
+    svg.appendChild(line);
+  }
+
+  function svgCircle(svg, p, radius, fill, stroke, width) {
+    const circle = document.createElementNS(SVG_NS, 'circle');
+    circle.setAttribute('cx', String(p.x));
+    circle.setAttribute('cy', String(p.y));
+    circle.setAttribute('r', String(radius));
+    circle.setAttribute('fill', fill);
+    if (stroke) {
+      circle.setAttribute('stroke', stroke);
+      circle.setAttribute('stroke-width', String(width || 1));
+    }
+    svg.appendChild(circle);
   }
 
   /**
-   * 刷新父子关系箭头（仅 2D）：
-   * parent center → child hinge midpoint → child center（折线，两端箭头）；
-   * 无 hinge 时退化为 parent center → child center 直线箭头。
+   * 局部骨架绘制（2D/3D 共用屏幕空间）：
+   * 父链蓝灰虚线 + 父端空心圆；子骨蓝色锥形 + 白描边；关节白芯红环。
+   * 3D 默认 X-ray 置顶，跟随折叠后的世界坐标投影。
    */
   function updateParentChildOverlay() {
     if (disposed) return;
     const overlay = parentLinkOverlay;
     if (!overlay.wrap || !overlay.svg) return;
     const links = getParentChildLinks(currentState);
-    overlay.count = links.length;
-    const shouldShow = currentView === '2d' && links.length > 0 && !alignMode;
+    const followLinks = getFollowLinks(currentState);
+    overlay.count = links.length + followLinks.length;
+    const shouldShow = (links.length > 0 || followLinks.length > 0) && !alignMode;
     overlay.visible = shouldShow;
     overlay.wrap.style.display = shouldShow ? 'block' : 'none';
     if (!shouldShow) {
       overlay.segments = 0;
+      while (overlay.svg.firstChild) overlay.svg.removeChild(overlay.svg.firstChild);
       return;
     }
 
@@ -2977,105 +3395,85 @@ export function createScene({
     const h = Math.max(1, size.h);
     overlay.svg.setAttribute('width', String(w));
     overlay.svg.setAttribute('height', String(h));
+    while (overlay.svg.firstChild) overlay.svg.removeChild(overlay.svg.firstChild);
 
-    const segments = [];
+    const drawn = [];
     for (const link of links) {
-      if (link.hingeMid) {
-        segments.push([link.parentCenter, link.hingeMid]);
-        segments.push([link.hingeMid, link.childCenter]);
-      } else {
-        segments.push([link.parentCenter, link.childCenter]);
-      }
+      const points = projectBonePoints(link);
+      if (!points || !points.parent || !points.child || !points.joint) continue;
+      drawn.push(points);
     }
-    overlay.segments = segments.length;
-    ensureParentLinkNodes(segments.length);
-
-    for (let i = 0; i < overlay.linePool.length; i++) {
-      const line = overlay.linePool[i];
-      if (i >= segments.length) {
-        line.setAttribute('visibility', 'hidden');
-        continue;
-      }
-      const [a, b] = segments[i];
-      const sa = gizmoWorldToScreen(a[0], a[1]);
-      const sb = gizmoWorldToScreen(b[0], b[1]);
-      line.setAttribute('visibility', 'visible');
-      line.setAttribute('x1', String(sa.x));
-      line.setAttribute('y1', String(sa.y));
-      line.setAttribute('x2', String(sb.x));
-      line.setAttribute('y2', String(sb.y));
+    const drawnFollow = [];
+    for (const link of followLinks) {
+      const points = projectFollowPoints(link);
+      if (!points || !points.follower || !points.target) continue;
+      drawnFollow.push(points);
     }
-
-    for (let i = 0; i < overlay.tailPool.length; i++) {
-      const tail = overlay.tailPool[i];
-      if (i >= segments.length) {
-        tail.setAttribute('visibility', 'hidden');
-        continue;
-      }
-      const [a, b] = segments[i];
-      const sa = gizmoWorldToScreen(a[0], a[1]);
-      const sb = gizmoWorldToScreen(b[0], b[1]);
-      let dx = sb.x - sa.x;
-      let dy = sb.y - sa.y;
+    overlay.segments = drawn.length * 3 + drawnFollow.length;
+    for (const points of drawnFollow) {
+      const { follower, target } = points;
+      // 跟随：青色点线 + 两端空心圆 + 目标端小箭头；不画骨/关节，避免误认为可折叠。
+      svgLine(overlay.svg, follower, target, FOLLOW_COLOR, 1.6, '2 5', 0.95);
+      svgCircle(overlay.svg, follower, 3.6, '#FDFBF7', FOLLOW_COLOR, 1.5);
+      svgCircle(overlay.svg, target, 3.6, '#FDFBF7', FOLLOW_COLOR, 1.5);
+      const dx = target.x - follower.x;
+      const dy = target.y - follower.y;
       const len = Math.hypot(dx, dy);
-      if (!(len > 1e-6)) {
-        tail.setAttribute('visibility', 'hidden');
-        continue;
+      if (len > 1e-3) {
+        const ux = dx / len;
+        const uy = dy / len;
+        const tipX = target.x - ux * 5;
+        const tipY = target.y - uy * 5;
+        const size = 7;
+        const half = 2.6;
+        const arrow = document.createElementNS(SVG_NS, 'polygon');
+        arrow.setAttribute(
+          'points',
+          `${tipX + ux * size},${tipY + uy * size} ` +
+            `${tipX - ux * size + -uy * half},${tipY - uy * size + ux * half} ` +
+            `${tipX - ux * size - -uy * half},${tipY - uy * size - ux * half}`,
+        );
+        arrow.setAttribute('fill', FOLLOW_COLOR);
+        overlay.svg.appendChild(arrow);
       }
-      dx /= len;
-      dy /= len;
-      // 尾巴：从箭头根部（tip-9px）向后 7px，方向更易识别
-      const tailFromX = sb.x - dx * (PARENT_LINK_ARROW_PX + PARENT_LINK_TAIL_PX);
-      const tailFromY = sb.y - dy * (PARENT_LINK_ARROW_PX + PARENT_LINK_TAIL_PX);
-      const tailToX = sb.x - dx * PARENT_LINK_ARROW_PX;
-      const tailToY = sb.y - dy * PARENT_LINK_ARROW_PX;
-      tail.setAttribute('visibility', 'visible');
-      tail.setAttribute('x1', tailFromX.toFixed(2));
-      tail.setAttribute('y1', tailFromY.toFixed(2));
-      tail.setAttribute('x2', tailToX.toFixed(2));
-      tail.setAttribute('y2', tailToY.toFixed(2));
     }
+    for (const points of drawn) {
+      const { parent, joint, child } = points;
+      // 父链：父中心 → 关节，虚线，不抢视觉
+      svgLine(overlay.svg, parent, joint, PARENT_LINK_COLOR, PARENT_LINK_WIDTH, '5 4', 0.95);
+      svgCircle(overlay.svg, parent, 3.2, '#FDFBF7', PARENT_LINK_COLOR, 1.4);
 
-    for (let i = 0; i < overlay.arrowPool.length; i++) {
-      const arrow = overlay.arrowPool[i];
-      if (i >= segments.length) {
-        arrow.setAttribute('visibility', 'hidden');
-        continue;
-      }
-      const [a, b] = segments[i];
-      const sa = gizmoWorldToScreen(a[0], a[1]);
-      const sb = gizmoWorldToScreen(b[0], b[1]);
-      let dx = sb.x - sa.x;
-      let dy = sb.y - sa.y;
+      // 子骨：关节 → 子件中心，近关节宽、靠子件窄的锥形
+      const dx = child.x - joint.x;
+      const dy = child.y - joint.y;
       const len = Math.hypot(dx, dy);
-      if (!(len > 1e-6)) {
-        arrow.setAttribute('visibility', 'hidden');
-        continue;
+      if (len > 1e-3) {
+        const ux = dx / len;
+        const uy = dy / len;
+        const nx = -uy;
+        const ny = ux;
+        const head = 6;
+        const tail = 1.6;
+        const polygon = document.createElementNS(SVG_NS, 'polygon');
+        polygon.setAttribute(
+          'points',
+          [
+            `${joint.x + nx * head},${joint.y + ny * head}`,
+            `${child.x + nx * tail},${child.y + ny * tail}`,
+            `${child.x - nx * tail},${child.y - ny * tail}`,
+            `${joint.x - nx * head},${joint.y - ny * head}`,
+          ].join(' '),
+        );
+        polygon.setAttribute('fill', BONE_COLOR);
+        polygon.setAttribute('fill-opacity', '0.9');
+        polygon.setAttribute('stroke', BONE_STROKE);
+        polygon.setAttribute('stroke-width', '2');
+        polygon.setAttribute('stroke-linejoin', 'round');
+        overlay.svg.appendChild(polygon);
       }
-      dx /= len;
-      dy /= len;
-      const tipX = sb.x;
-      const tipY = sb.y;
-      const baseX = tipX - dx * PARENT_LINK_ARROW_PX;
-      const baseY = tipY - dy * PARENT_LINK_ARROW_PX;
-      const halfBase = PARENT_LINK_ARROW_PX * 0.45;
-      const perpX = -dy * halfBase;
-      const perpY = dx * halfBase;
-      arrow.setAttribute('visibility', 'visible');
-      arrow.setAttribute(
-        'points',
-        tipX.toFixed(2) +
-          ',' +
-          tipY.toFixed(2) +
-          ' ' +
-          (baseX + perpX).toFixed(2) +
-          ',' +
-          (baseY + perpY).toFixed(2) +
-          ' ' +
-          (baseX - perpX).toFixed(2) +
-          ',' +
-          (baseY - perpY).toFixed(2),
-      );
+
+      // 关节：白芯红环
+      svgCircle(overlay.svg, joint, 5.2, '#FDFBF7', JOINT_COLOR, 2);
     }
   }
 
@@ -3573,6 +3971,14 @@ export function createScene({
 
   function updateFreeGizmo() {
     if (!freeGizmo.group) return;
+    if (captureClean) {
+      freeGizmo.group.visible = false;
+      if (freeGuideLine) {
+        freeGuideLine.visible = false;
+        if (freeGuideLine.mesh) freeGuideLine.mesh.visible = false;
+      }
+      return;
+    }
     if (!freeGizmo.drag || freeGizmo.drag.kind !== 'rotate') hideFreeAngleHud();
     if (alignMode || worldCenterGizmo.active) {
       if (freeGizmo.drag) {
@@ -3930,6 +4336,10 @@ export function createScene({
   function updateWorldCenterGizmo() {
     const group = worldCenterGizmo.group;
     if (!group) return;
+    if (captureClean) {
+      group.visible = false;
+      return;
+    }
     group.visible = worldCenterGizmo.active;
     if (!worldCenterGizmo.active) return;
     const center = worldCenterGizmo.center;
@@ -5426,6 +5836,8 @@ export function createScene({
       updateTextureOverlayGeometry(rec, state, textureBounds);
       const opacityBase = partEffectiveOpacity(state, state.parts ? state.parts[rec.id] : null);
       const opacity = rec.dimmed ? opacityBase * DIM_OPACITY : opacityBase;
+      const fadeFactor = timelineOpacityFactor(state, rec.id);
+      const fading = fadeFactor > 0.001 && fadeFactor < 0.999;
       const aMap = textureDisplay.ready.a ? textureDisplay.maps.a : null;
       const bMap = textureDisplay.ready.b ? textureDisplay.maps.b : null;
       const aHasUV = !!(rec.textureA.geometry && rec.textureA.geometry.getAttribute('uv') && rec.textureA.geometry.getAttribute('uv').count > 0);
@@ -5444,6 +5856,9 @@ export function createScene({
       }
       rec.textureA.material.opacity = opacity;
       rec.textureB.material.opacity = opacity;
+      // 淡入时贴图覆盖层也参与深度遮挡，否则背面贴图和边线会透出来。
+      rec.textureA.material.depthWrite = fading;
+      rec.textureB.material.depthWrite = fading;
       const previewOnly = currentView !== '3d';
       rec.textureA.visible = !!(aHasUV && aMap && faces.a && faces.a.assetId && opacity > 0.001 && (!previewOnly || textureDisplay.previewFace === 'a'));
       rec.textureB.visible = !!(bHasUV && bMap && faces.b && faces.b.assetId && opacity > 0.001 && (!previewOnly || textureDisplay.previewFace === 'b'));
@@ -5592,7 +6007,15 @@ export function createScene({
         /* 忽略 */
       }
     }
+    if (rec.fadeMat && typeof rec.fadeMat.dispose === 'function') {
+      try {
+        rec.fadeMat.dispose();
+      } catch {
+        /* 忽略 */
+      }
+    }
     rec.transparentMat = null;
+    rec.fadeMat = null;
     partRecords.delete(rec.id);
   }
 
@@ -6111,7 +6534,7 @@ export function createScene({
   function updateTimelineHighlight() {
     const helper = ensureTimelineHighlight();
     if (!helper) return;
-    if (alignMode || !timelineHighlightRootId || currentView !== '3d' || !currentState) {
+    if (captureClean || alignMode || !timelineHighlightRootId || currentView !== '3d' || !currentState) {
       helper.visible = false;
       return;
     }
@@ -6147,6 +6570,16 @@ export function createScene({
     requestRender();
   }
 
+  /** 步骤编辑用：限制舞台上的根装配组；传 null 取消限制。 */
+  function setStageRootIds(rootIds) {
+    stageRootIdsOverride = Array.isArray(rootIds) ? new Set(rootIds) : null;
+    if (!currentState) return false;
+    lastSyncedState = null;
+    sync(currentState);
+    requestRender();
+    return true;
+  }
+
   /**
    * 预览时间轴某一时刻：只更新场景矩阵/相机，不写 store。
    * 用于播放和拖动播放头；松手/暂停后由 UI 调 store.applyTimelineTime 写回。
@@ -6179,10 +6612,34 @@ export function createScene({
     }
     ribbonGeomDirty = true;
     updateTimelineHighlight();
+    timelineVisibilityOverride = frame.visibility && typeof frame.visibility === 'object'
+      ? frame.visibility
+      : null;
+    timelineOpacityOverride = frame.opacity && typeof frame.opacity === 'object'
+      ? frame.opacity
+      : null;
+    if (frame.visibility) {
+      for (const rec of partRecords.values()) {
+        const rootId = partRootIdFor(frameState.parts, rec.id);
+        if (Object.prototype.hasOwnProperty.call(frame.visibility, rootId)) {
+          rec.group.visible = frame.visibility[rootId] !== false;
+        }
+      }
+    }
+    // 可见性与淡入淡出改动会影响选中手柄与父/子骨架等独立 overlay，必须在预览后立即重算。
+    updatePartAppearance(currentState);
+    // 姿态/可见性变化后立即重建边线 ribbon，避免快速拖动时部分边线仍停在上一帧。
+    settleRibbons();
+    // 贴图覆盖层是独立材质/几何：也必须跟随当前时间点的可见性、透明度与排版状态，
+    // 否则贴图模式的步骤预览/导出仍停留在上次 applyState 的画面（不淡入、错面）。
+    updateTextureOverlays(currentState);
+    updateFreeGizmo();
+    updateParentChildOverlay();
+    updateHingeDialState();
     if (frame.camera) {
       cam3.theta = frame.camera.theta;
       cam3.phi = frame.camera.phi;
-      cam3.radius = frame.camera.radius;
+      cam3.radius = cameraActualRadius(frame.camera.radius);
       cam3.target.set(frame.camera.target[0], frame.camera.target[1], frame.camera.target[2]);
       cam3.initialized = true;
       updateCamera();
@@ -6203,7 +6660,7 @@ export function createScene({
     cancelViewTween();
     cam3.theta = theta;
     cam3.phi = Math.min(Math.PI, Math.max(0, phi));
-    cam3.radius = radius;
+    cam3.radius = cameraActualRadius(radius);
     cam3.target.set(target[0], target[1], target[2]);
     if (typeof pose.ortho === 'boolean') cam3.ortho = pose.ortho;
     cam3.initialized = true;
@@ -6212,13 +6669,49 @@ export function createScene({
     return true;
   }
 
+  /** 把镜头半径统一按 50° 参考 FOV 归一化保存；显示/拾取时换算回当前 FOV 的实际距离。 */
+  function cameraDollyFactor(fovValue = persp.fov) {
+    const fov = clamp(Number(fovValue) || persp.fov, MIN_CAMERA_FOV, MAX_CAMERA_FOV);
+    return Math.tan((DEFAULT_CAMERA_FOV * Math.PI) / 360) / Math.tan((fov * Math.PI) / 360);
+  }
+
+  function cameraActualRadius(storedRadius) {
+    return Math.max(1e-5, Number(storedRadius) || 0) * cameraDollyFactor(persp.fov);
+  }
+
+  function cameraStoredRadius(actualRadius = cam3.radius) {
+    return Math.max(1e-5, Number(actualRadius) || 0) / cameraDollyFactor(persp.fov);
+  }
+
+  /** 3D 透视相机视野（垂直 FOV，度）；项目级静态相机参数，不写入镜头关键帧。 */
+  function getCameraFov() {
+    return persp.fov;
+  }
+
+  function setCameraFov(value) {
+    if (disposed) return null;
+    const fov = clamp(Number(value), MIN_CAMERA_FOV, MAX_CAMERA_FOV);
+    if (!Number.isFinite(fov)) return persp.fov;
+    if (Math.abs(persp.fov - fov) < 1e-6) return persp.fov;
+    const previousFactor = cameraDollyFactor(persp.fov);
+    persp.fov = fov;
+    persp.updateProjectionMatrix();
+    // 改变镜头视野时保持归一化半径不变：等效于按 tan(old/2)/tan(new/2) 同步 dolly。
+    if (Number.isFinite(cam3.radius) && cam3.radius > 0) {
+      cam3.radius = Math.max(1e-5, cam3.radius * (cameraDollyFactor(fov) / previousFactor));
+    }
+    if (currentView === '3d') updateCamera();
+    requestRender();
+    return fov;
+  }
+
   /** 当前 3D 镜头姿态：方向、缩放和观察目标。 */
   function getCameraPose() {
     if (disposed) return null;
     return {
       theta: cam3.theta,
       phi: cam3.phi,
-      radius: cam3.radius,
+      radius: cameraStoredRadius(),
       target: [cam3.target.x, cam3.target.y, cam3.target.z],
       ortho: !!cam3.ortho,
     };
@@ -6249,6 +6742,7 @@ export function createScene({
     const state = currentState;
     const thickness = Math.max(0, Number(state.globalThickness) || 0);
     const endCamera = normalizeSnapshotCameraPose(cameraPose);
+    if (endCamera) endCamera.radius = cameraActualRadius(endCamera.radius);
     const startCamera = endCamera
       ? {
           theta: cam3.theta,
@@ -6464,7 +6958,21 @@ export function createScene({
 
   function partEffectiveOpacity(state, part) {
     const own = part ? Number(part.opacity) : NaN;
-    return Number.isFinite(own) ? Math.min(1, Math.max(0, own)) : 1;
+    const base = Number.isFinite(own) ? Math.min(1, Math.max(0, own)) : 1;
+    if (!part || !timelineOpacityOverride || !state || !state.parts) return base;
+    const rootId = partRootIdFor(state.parts, part.id);
+    const value = timelineOpacityOverride[rootId];
+    if (typeof value !== 'number' || !Number.isFinite(value)) return base;
+    return base * Math.min(1, Math.max(0, value));
+  }
+
+  /** 时间轴预览时当前根组的透明度系数（1 = 不覆盖）。 */
+  function timelineOpacityFactor(state, partId) {
+    if (!timelineOpacityOverride || !state || !state.parts) return 1;
+    const value = timelineOpacityOverride[partRootIdFor(state.parts, partId)];
+    return typeof value === 'number' && Number.isFinite(value)
+      ? Math.min(1, Math.max(0, value))
+      : 1;
   }
 
   /** 透明零件的专用材质：仅正面 + 不写深度，避免 A/B 背面混色并允许看穿到后方零件。 */
@@ -6479,6 +6987,20 @@ export function createScene({
       depthWrite: false,
     });
     return rec.transparentMat;
+  }
+
+  /** 时间轴/步骤淡入专用材质：透明但保留深度写入，避免背面边线穿透。 */
+  function ensurePartFadeMaterial(rec) {
+    if (rec.fadeMat) return rec.fadeMat;
+    rec.fadeMat = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      side: THREE.FrontSide,
+      transparent: true,
+      opacity: 1,
+      depthTest: true,
+      depthWrite: true,
+    });
+    return rec.fadeMat;
   }
 
   /**
@@ -6807,13 +7329,13 @@ export function createScene({
       lastOutlineHex = outlineHex;
       MAT.outline.color.set(outlineHex);
     }
-    const selectedPartId = state.selectedPartId || null;
-    const selectedIds = selectedPartIdSet(state);
-    const hoverPartId = state.hoverPartId || null;
-    const bindParentId = state.bindParentId || null;
+    const selectedPartId = captureClean ? null : state.selectedPartId || null;
+    const selectedIds = captureClean ? new Set() : selectedPartIdSet(state);
+    const hoverPartId = captureClean ? null : state.hoverPartId || null;
+    const bindParentId = captureClean ? null : state.bindParentId || null;
     const isolateIds = isolatePartIdSet(state);
-    const assignMode = state.mode === 'assignHinge';
-    const bindMode = isBindParentMode(state);
+    const assignMode = !captureClean && state.mode === 'assignHinge';
+    const bindMode = !captureClean && isBindParentMode(state);
     const bindCandidates = bindCandidateIdSet(state);
     // 2D 临时描图：所有零件面统一使用 referenceTraceOpacity（覆盖独立 opacity）
     const traceEnabled = currentView !== '3d' && state.referenceTraceEnabled === true;
@@ -6837,7 +7359,7 @@ export function createScene({
     // 法线箭头：仅选中零件 + 选中零件的直接父零件
     const selectedPart = selectedPartId ? parts[selectedPartId] : null;
     const parentId = selectedPart && selectedPart.parentId ? selectedPart.parentId : null;
-    const hingePartIds = currentView === '3d' ? hingeInteractionPartIds(state) : null;
+    const localHingeIds = localHingePartIds(state);
 
     // 选中集合变化（含多选）→ silhouette 外轮廓需要重建
     const outlineSig = Array.from(selectedIds).sort().join('|');
@@ -6854,7 +7376,14 @@ export function createScene({
     for (const rec of partRecords.values()) {
       const part = parts[rec.id];
       // 有效可见性：自己可见且所有祖先可见（隐藏装配组只写根，子孙继承隐藏）。
-      const partVisible = !part || isPartVisibleInTree(parts, rec.id);
+      let partVisible = !part || isPartVisibleInTree(parts, rec.id);
+      const rootIdForVisibility = partRootIdFor(parts, rec.id);
+      if (timelineVisibilityOverride && Object.prototype.hasOwnProperty.call(timelineVisibilityOverride, rootIdForVisibility)) {
+        partVisible = timelineVisibilityOverride[rootIdForVisibility] !== false;
+      } else if (stageRootIdsOverride) {
+        // 步骤编辑：舞台集合决定可见性（步骤照片不继承编辑前的 part.visible）。
+        partVisible = stageRootIdsOverride.has(rootIdForVisibility);
+      }
       const isolatedOut = isolateIds.size > 0 && !isolateIds.has(rec.id);
       rec.group.visible = partVisible && !isolatedOut;
       // bindParent 模式：非候选零件半透明（选中子件也 dim），合法候选正常
@@ -6868,10 +7397,19 @@ export function createScene({
 
       // 面片材质：透明度 < 1 时使用正面透明材质（背面剔除，避免 A/B 混色）；
       // 2D 描图模式统一用 traceOpacity；assign/bind dim 继续乘 DIM_OPACITY。
+      const fadeFactor = timelineOpacityFactor(state, rec.id);
+      const fading = fadeFactor > 0.001 && fadeFactor < 0.999;
       const baseOpaque = traceOpacity !== null ? traceOpacity : partEffectiveOpacity(state, parts[rec.id]);
       const opaque = dimmed ? baseOpaque * DIM_OPACITY : baseOpaque;
       let meshMat;
-      if (opaque < 0.999) {
+      if (fading && opaque > 0.001) {
+        // 步骤/时间轴淡入：保留深度写入，让透明面仍能遮挡背面边线；贴图/边线共用同一个 fade 因子。
+        const fadeMat = ensurePartFadeMaterial(rec);
+        fadeMat.opacity = opaque;
+        fadeMat.depthWrite = true;
+        meshMat = fadeMat;
+      } else if (opaque < 0.999) {
+        // 用户静态设置的零件透明度保持原有“可看穿内部”的透明材质，不走淡入深度策略。
         const transparentMat = ensurePartTransparentMaterial(rec);
         transparentMat.opacity = opaque;
         transparentMat.depthWrite = false;
@@ -6886,14 +7424,15 @@ export function createScene({
 
       // 边线 ribbon：颜色来自 state.edgeColor；选中/悬停橙色高亮，宽度跟随配置
       const color = selected || hovered ? '#FF8800' : edgeColor;
-      const alpha = dimmed ? DIM_OPACITY : hovered ? 0.8 : 1;
-      const xrayAlpha = dimmed ? occludedOpacity * DIM_OPACITY : occludedOpacity;
+      const alpha = (dimmed ? DIM_OPACITY : hovered ? 0.8 : 1) * fadeFactor;
+      // 淡入时关闭 XRay，否则 xray 通道会主动把背面边线画出来。
+      const xrayAlpha = fading ? 0 : (dimmed ? occludedOpacity * DIM_OPACITY : occludedOpacity) * fadeFactor;
       rec.edgeVisible.material = getRibbonMaterial(color, alpha, true);
       rec.edgeXray.material = getRibbonMaterial(color, xrayAlpha, false);
       const edgeDrawable = hasPosition(rec.edgeVisible) && rec.group.visible;
       rec.edgeVisible.visible = edgeDrawable && alpha > 0.001;
       rec.edgeXray.visible = edgeDrawable && xrayAlpha > 0.001;
-      rec.highlightRibbon.material = getRibbonMaterial('#FF8800', dimmed ? DIM_OPACITY : 1, false);
+      rec.highlightRibbon.material = getRibbonMaterial('#FF8800', (dimmed ? DIM_OPACITY : 1) * fadeFactor, fading);
 
       updateHighlightLines(rec, state);
       rec.highlightRibbon.visible =
@@ -6903,8 +7442,8 @@ export function createScene({
       // 选中主零件额外显示红色圆柱。
       updateHingeAxisOffset(rec, state);
       const hasHinge = !!rec.hingeEdgeId && Array.isArray(rec.hingePoints);
-      rec.hingeRibbon.material = getRibbonMaterial('#FF2222', dimmed ? DIM_OPACITY : 1, false);
-      const isHingeVisible = currentView === '3d' ? hingePartIds.has(rec.id) : true;
+      rec.hingeRibbon.material = getRibbonMaterial('#FF2222', (dimmed ? DIM_OPACITY : 1) * fadeFactor, fading);
+      const isHingeVisible = localHingeIds.has(rec.id);
       const showHingeLine = isHingeVisible;
       rec.hingeRibbon.visible =
         hasHinge && showHingeLine && rec.group.visible && hasPosition(rec.hingeRibbon) && !alignMode;
@@ -6940,7 +7479,7 @@ export function createScene({
         !alignMode;
 
       // 避让箭头
-      rec.avoidArrow.visible = currentView === '3d' && !!avoidedCache[rec.id] && rec.group.visible && !alignMode;
+      rec.avoidArrow.visible = currentView === '3d' && !!avoidedCache[rec.id] && rec.group.visible && !alignMode && !captureClean;
 
       // 2D 拾取过滤：隐藏零件 / bind 非候选的边与顶点不参与拾取
       const pickable = rec.group.visible && !bindBlocked;
@@ -7318,6 +7857,19 @@ export function createScene({
 
     // 4.5) 参考边投影吸附：橙色菱形（与顶点吸附的橙色圆点区分）
     if (state && state.drawSnapType === 'edge' && preview) addSnapDiamond(preview);
+    // 4.6) 网格吸附：空心方框，明确提示落点被网格接住
+    if (state && state.drawSnapType === 'grid' && preview) {
+      const sp = gizmoWorldToScreen(preview[0], preview[1]);
+      const box = document.createElementNS(SVG_NS, 'rect');
+      box.setAttribute('x', String(sp.x - 4));
+      box.setAttribute('y', String(sp.y - 4));
+      box.setAttribute('width', '8');
+      box.setAttribute('height', '8');
+      box.setAttribute('fill', 'none');
+      box.setAttribute('stroke', draftColor);
+      box.setAttribute('stroke-width', '1.6');
+      svg.appendChild(box);
+    }
 
     // 5) 参考边：进闭环实线，否则虚线；被剪掉的悬边降透明度。
     const verts = (state && state.vertices) || {};
@@ -7613,29 +8165,44 @@ export function createScene({
     }
     for (const [index, sp] of [screenA, screenB].entries()) {
       if (!sp) continue;
-      const snapped = index < points.length && pointSnaps[index] === 'vertex'
-        ? true
-        : index < points.length && pointSnaps[index] === 'edge'
-          ? true
-          : false;
+      const snapKind = index < points.length ? pointSnaps[index] : null;
+      const snapped = snapKind === 'vertex' || snapKind === 'edge' || snapKind === 'grid';
       add('circle', {
         cx: sp.x, cy: sp.y, r: 4.2,
         fill: snapped ? '#FF8800' : '#D8516B',
         stroke: '#FDFBF7',
         'stroke-width': 1.6,
       });
+      if (snapKind === 'grid') {
+        add('rect', {
+          x: sp.x - 6, y: sp.y - 6, width: 12, height: 12,
+          fill: 'none', stroke: '#FF8800', 'stroke-width': 1.6,
+        });
+      }
     }
     // 吸附反馈：橙色环 + 端点/边线标签；与粉色测量线区分。
     if (hover && hoverScreen) {
-      if (hoverSnap === 'vertex' || hoverSnap === 'edge') {
-        add('circle', {
-          cx: hoverScreen.x, cy: hoverScreen.y, r: 7,
-          fill: 'none', stroke: '#FF8800', 'stroke-width': 2.2,
+      if (hoverSnap === 'grid') {
+        add('rect', {
+          x: hoverScreen.x - 7, y: hoverScreen.y - 7, width: 14, height: 14,
+          fill: 'none', stroke: '#FF8800', 'stroke-width': 2,
         });
-        add('circle', {
-          cx: hoverScreen.x, cy: hoverScreen.y, r: 2.2, fill: '#FF8800',
+        add('rect', {
+          x: hoverScreen.x - 2, y: hoverScreen.y - 2, width: 4, height: 4,
+          fill: '#FF8800',
         });
-        const snapLabel = hoverSnap === 'vertex' ? '端点' : '边线';
+      }
+      if (hoverSnap === 'vertex' || hoverSnap === 'edge' || hoverSnap === 'grid') {
+        if (hoverSnap !== 'grid') {
+          add('circle', {
+            cx: hoverScreen.x, cy: hoverScreen.y, r: 7,
+            fill: 'none', stroke: '#FF8800', 'stroke-width': 2.2,
+          });
+          add('circle', {
+            cx: hoverScreen.x, cy: hoverScreen.y, r: 2.2, fill: '#FF8800',
+          });
+        }
+        const snapLabel = hoverSnap === 'vertex' ? tr('端点') : hoverSnap === 'edge' ? tr('边线') : tr('网格');
         const labelX = Math.min(size.w - 20, Math.max(20, hoverScreen.x + 14));
         const labelY = Math.min(size.h - 10, Math.max(14, hoverScreen.y - 14));
         add('text', {
@@ -8071,6 +8638,7 @@ export function createScene({
     settleRibbons();
     updateWorldCenterGizmo();
     if (hingeDial.visible) layoutHingeDial();
+    if (currentView === '2d' && currentState) updateGrid(currentState);
   }
 
   function boundsSize() {
@@ -8325,17 +8893,32 @@ export function createScene({
   function isPartPickable(state, partId) {
     if (!state) return true;
     const part = state.parts ? state.parts[partId] : null;
-    if (!part || !isPartVisibleInTree(state.parts, partId)) return false;
+    if (!part || !partEffectiveVisible(state, partId)) return false;
     const isolateIds = isolatePartIdSet(state);
     if (isolateIds.size > 0 && !isolateIds.has(partId)) return false;
     if (isBindParentMode(state) && !bindCandidateIdSet(state).has(partId)) return false;
     return true;
   }
 
+  function partRootIdFor(parts, partId) {
+    let id = partId;
+    const seen = new Set();
+    while (parts && parts[id] && parts[id].parentId && !seen.has(id)) {
+      seen.add(id);
+      id = parts[id].parentId;
+    }
+    return id;
+  }
+
   function partEffectiveVisible(state, partId) {
     const part = state.parts ? state.parts[partId] : null;
     if (!part) return false;
-    if (!isPartVisibleInTree(state.parts, partId)) return false;
+    const rootId = partRootIdFor(state.parts, partId);
+    if (timelineVisibilityOverride && Object.prototype.hasOwnProperty.call(timelineVisibilityOverride, rootId)) {
+      if (!timelineVisibilityOverride[rootId]) return false;
+    } else if (stageRootIdsOverride) {
+      if (!stageRootIdsOverride.has(rootId)) return false;
+    } else if (!isPartVisibleInTree(state.parts, partId)) return false;
     const isolateIds = isolatePartIdSet(state);
     if (isolateIds.size > 0 && !isolateIds.has(partId)) return false;
     return true;
@@ -8343,6 +8926,7 @@ export function createScene({
 
   /** 把一份状态整体应用到场景（2D/3D 的区别只在 refreshMatrices 的矩阵来源） */
   function applyState(state, viewChanged) {
+    timelineVisibilityOverride = null;
     const thickness = Math.max(0, isNum(state.globalThickness) ? state.globalThickness : 0);
     refreshMatrices(state, thickness);
     partOrder = computePartOrder(state);
@@ -8473,6 +9057,7 @@ export function createScene({
     if (currentState) applyReferenceLayerOrder(currentState);
     if (is2D) hideHingeDial();
     const showGuides = !currentState || currentState.showGuides !== false;
+    if (axisOverlay && container && axisOverlay.parentNode !== container) container.appendChild(axisOverlay);
     if (axisOverlay) axisOverlay.style.display = is2D ? 'none' : 'block';
     gridAxes.visible = !is2D && gridGroup.visible;
     overlayGroup.visible = is2D;
@@ -8496,6 +9081,8 @@ export function createScene({
     if (state === lastSyncedState && !viewChanged) return; // 幂等：同快照且视图未变
     lastSyncedState = state;
     currentState = state;
+    timelineVisibilityOverride = null;
+    timelineOpacityOverride = null;
     applyState(state, viewChanged);
   }
 
@@ -8890,7 +9477,7 @@ export function createScene({
   }
 
   function projectDialPoint(world) {
-    _dialProjected.copy(world).project(persp);
+    _dialProjected.copy(world).project(activeCamera());
     if (_dialProjected.z > 1) return null;
     const rect = canvas.getBoundingClientRect();
     return {
@@ -9087,7 +9674,7 @@ export function createScene({
     }
     const rec = partRecords.get(hingeDial.partId);
     const part = state.parts ? state.parts[hingeDial.partId] : null;
-    if (!rec || !part || !rec.hingePoints) {
+    if (!rec || !part || !rec.hingePoints || !rec.group.visible) {
       hideHingeDial();
       return;
     }
@@ -9579,7 +10166,7 @@ export function createScene({
   function tick() {
     if (disposed) return;
     rafId = requestAnimationFrame(tick);
-    if (!ready || !needsRender) return;
+    if (!ready || !needsRender || captureRendering) return;
     if (size.w <= 0 || size.h <= 0) return;
     needsRender = false;
     // 每步单独兜底：DOM 覆盖层更新异常时也必须继续渲染画布，
@@ -9600,6 +10187,7 @@ export function createScene({
       warnOnce('measure-svg', '测量层更新失败：' + (err && err.message ? err.message : String(err)));
     }
     try {
+      applyLiveBackground();
       renderer.render(scene, activeCamera());
       renderFailureRecovered = false;
     } catch (err) {
@@ -9636,8 +10224,8 @@ export function createScene({
       canvas.style.display = 'none';
       const el = document.createElement('div');
       el.textContent =
-        '3D 视图初始化失败：' +
-        (err && err.message ? err.message : String(err || 'WebGPU / WebGL2 不可用'));
+        tr('3D 视图初始化失败：') +
+        (err && err.message ? err.message : String(err || tr('WebGPU / WebGL2 不可用')));
       el.style.cssText =
         'display:flex;align-items:center;justify-content:center;width:100%;height:100%;' +
         'box-sizing:border-box;padding:16px;text-align:center;white-space:pre-wrap;' +
@@ -9646,7 +10234,7 @@ export function createScene({
       container.appendChild(el);
       errorEl = el;
     } catch {
-      warnOnce('init-error', '渲染初始化失败，且无法在容器中显示错误文本');
+      warnOnce('init-error', tr('渲染初始化失败，且无法在容器中显示错误文本'));
     }
   }
 
@@ -9725,6 +10313,12 @@ export function createScene({
       cancelAnimationFrame(rafId);
       rafId = 0;
     }
+    if (captureRenderTarget) {
+      try { captureRenderTarget.dispose(); } catch { /* 忽略 */ }
+      captureRenderTarget = null;
+      captureRenderTargetW = 0;
+      captureRenderTargetH = 0;
+    }
     if (resizeObserver) {
       try {
         resizeObserver.disconnect();
@@ -9747,6 +10341,13 @@ export function createScene({
           /* 忽略 */
         }
       }
+      if (rec.fadeMat && typeof rec.fadeMat.dispose === 'function') {
+        try {
+          rec.fadeMat.dispose();
+        } catch {
+          /* 忽略 */
+        }
+      }
     }
     partRecords.clear();
     scene.remove(overlayGroup);
@@ -9759,6 +10360,9 @@ export function createScene({
       }
     }
     domMarkEl = null;
+    if (gridCanvas && gridCanvas.parentNode) {
+      try { gridCanvas.parentNode.removeChild(gridCanvas); } catch { /* 忽略 */ }
+    }
     disposeObjectTree(scene);
 
     // 点层圆贴图（PointsMaterial/quad 的 map 不会被 disposeObjectTree 自动释放）
@@ -9837,6 +10441,10 @@ export function createScene({
     disposeTransformGizmo();
 
     // 右上角 XYZ 轴指示 DOM
+    if (axisObserver) {
+      axisObserver.disconnect();
+      axisObserver = null;
+    }
     if (axisOverlay && axisOverlay.parentNode) {
       try {
         axisOverlay.parentNode.removeChild(axisOverlay);
@@ -9889,6 +10497,111 @@ export function createScene({
     lastSyncedState = null;
   }
 
+  /** 导出时隐藏选中轮廓、变换手柄等只属于交互的 3D 辅助对象。 */
+  function setCaptureMode(active) {
+    const next = !!active;
+    if (next === captureClean) return;
+    captureClean = next;
+    if (currentState) applyState(currentState, false);
+    updateFreeGizmo();
+    updateWorldCenterGizmo();
+    updateTimelineHighlight();
+    requestRender();
+  }
+
+  /**
+   * 按当前画布 CSS 坐标裁剪并立即渲染一帧；输出画布包含透明背景，
+   * 由导出层再合成页面背景。调用前应先用 showTimelineFrame 设置时间点。
+   */
+  async function captureFrame(rect, options = {}) {
+    if (disposed || !ready || !renderer) throw new Error('renderer-not-ready');
+    const crop = rect && typeof rect === 'object' ? rect : {};
+    const left = Number(crop.left);
+    const top = Number(crop.top);
+    const width = Number(crop.width);
+    const height = Number(crop.height);
+    if (![left, top, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
+      throw new Error('invalid-capture-rect');
+    }
+    const camera = activeCamera();
+    if (!camera) throw new Error('camera-not-ready');
+    const source = renderer.domElement;
+    if (!source || source.width <= 0 || source.height <= 0) throw new Error('canvas-empty');
+    const scaleX = source.width / Math.max(1, size.w);
+    const scaleY = source.height / Math.max(1, size.h);
+    const outW = Math.max(1, Math.round(width * scaleX));
+    const outH = Math.max(1, Math.round(height * scaleY));
+    const x0 = Math.max(0, Math.min(source.width - outW, Math.round(left * scaleX)));
+    const y0 = Math.max(0, Math.min(source.height - outH, Math.round(top * scaleY)));
+    const out = document.createElement('canvas');
+    out.width = outW;
+    out.height = outH;
+    const ctx = out.getContext('2d');
+    if (!ctx) throw new Error('canvas-2d-unavailable');
+    const captureOptions = options && typeof options === 'object' ? options : {};
+    const captureBackground = Object.prototype.hasOwnProperty.call(captureOptions, 'background')
+      ? captureOptions.background
+      : null;
+    captureRendering = true;
+    try {
+      applyRendererBackground(captureBackground);
+      if (backendName === 'webgpu' && typeof renderer.setRenderTarget === 'function' && typeof renderer.readRenderTargetPixelsAsync === 'function') {
+        // WebGPU 画布的 swap-chain 不能稳定被 drawImage 读回；改用离屏 RenderTarget 读像素。
+        const targetW = source.width;
+        const targetH = source.height;
+        if (!captureRenderTarget || captureRenderTargetW !== targetW || captureRenderTargetH !== targetH) {
+          if (captureRenderTarget && typeof captureRenderTarget.dispose === 'function') {
+            try { captureRenderTarget.dispose(); } catch { /* 忽略 */ }
+          }
+          captureRenderTarget = new THREE.RenderTarget(targetW, targetH, {
+            type: THREE.UnsignedByteType,
+            format: THREE.RGBAFormat,
+            depthBuffer: true,
+            stencilBuffer: false,
+            samples: 0,
+          });
+          captureRenderTarget.texture.colorSpace = THREE.SRGBColorSpace;
+          captureRenderTarget.texture.generateMipmaps = false;
+          captureRenderTargetW = targetW;
+          captureRenderTargetH = targetH;
+        }
+        const previousTarget = typeof renderer.getRenderTarget === 'function' ? renderer.getRenderTarget() : null;
+        try {
+          renderer.setRenderTarget(captureRenderTarget);
+          if (typeof renderer.renderAsync === 'function') await renderer.renderAsync(scene, camera);
+          else renderer.render(scene, camera);
+          const raw = await renderer.readRenderTargetPixelsAsync(captureRenderTarget, 0, 0, targetW, targetH);
+          const pixels = raw instanceof Uint8Array ? raw : new Uint8Array(raw && raw.buffer ? raw.buffer : raw);
+          const bytesPerRow = Math.ceil((targetW * 4) / 256) * 256;
+          const data = new Uint8ClampedArray(outW * outH * 4);
+          for (let y = 0; y < outH; y += 1) {
+            const sy = y0 + y;
+            const from = sy * bytesPerRow + x0 * 4;
+            data.set(pixels.subarray(from, from + outW * 4), y * outW * 4);
+          }
+          ctx.putImageData(new ImageData(data, outW, outH), 0, 0);
+        } finally {
+          renderer.setRenderTarget(previousTarget);
+        }
+      } else {
+        if (typeof renderer.renderAsync === 'function') await renderer.renderAsync(scene, camera);
+        else renderer.render(scene, camera);
+        ctx.drawImage(source, x0, y0, out.width, out.height, 0, 0, out.width, out.height);
+      }
+    } finally {
+      captureRendering = false;
+      applyLiveBackground();
+    }
+    return out;
+  }
+
+  /** 设置 3D 实时页面背景色（由 App 从画布实际样式传入）。 */
+  function setBackdropColor(value) {
+    if (typeof value === 'string' && value.trim()) backdropColor = value.trim();
+    requestRender();
+    return backdropColor;
+  }
+
   /* ============================== 对外 API ============================== */
 
   /**
@@ -9932,10 +10645,16 @@ export function createScene({
     project2D,
     getCameraPose,
     setCameraPose,
+    setBackdropColor,
+    getCameraFov,
+    setCameraFov,
     setIntersectionSuppressed,
     setTimelineHighlightRoot,
     refreshSize: () => handleResize(),
     showTimelineFrame,
+    setStageRootIds,
+    setCaptureMode,
+    captureFrame,
     dispose,
 
     // ---- 契约之外的只读附加能力（软依赖，UI / 交互层可探测）----

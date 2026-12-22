@@ -6,6 +6,7 @@
  * - 大图资产不在这里，贴图阶段另走 assets 接口。
  */
 import { createState, deserializeState, serializeState } from '../core/model.js';
+import { tr } from './messages.js';
 
 export const LOCAL_STORAGE_KEY = 'paper-fold-designer:v1';
 export const PROJECT_ID_KEY = 'paper-fold-designer:project-id';
@@ -119,7 +120,7 @@ async function cacheProject(project) {
       const tx = db.transaction(CACHE_STORE, 'readwrite');
       tx.objectStore(CACHE_STORE).put({
         id: project.id,
-        name: project.name || '未命名项目',
+        name: project.name || tr('未命名项目'),
         revision: project.revision || 1,
         updatedAt: project.updatedAt || new Date().toISOString(),
         lastOpenedAt: project.lastOpenedAt || null,
@@ -202,7 +203,7 @@ async function jsonFetch(path, options = {}) {
 function createHttpPersistence(project, baseUrl) {
   let id = project.id;
   let revision = Number(project.revision) || 1;
-  let name = project.name || '未命名项目';
+  let name = project.name || tr('未命名项目');
   let chain = Promise.resolve();
 
   function enqueue(task) {
@@ -261,7 +262,7 @@ function createHttpPersistence(project, baseUrl) {
       const result = await jsonFetch('/api/projects', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: projectName || '未命名项目', data }),
+        body: JSON.stringify({ name: projectName || tr('未命名项目'), data }),
       });
       const doc = result && result.project;
       if (!doc) throw new Error('create-project-failed');
@@ -287,7 +288,7 @@ function createHttpPersistence(project, baseUrl) {
 
 function createLocalPersistence(project) {
   let id = project?.id || projectIdFromLocal() || ('local-' + Date.now().toString(36));
-  let name = project?.name || '本地项目';
+  let name = project?.name || tr('本地项目');
   let revision = Number(project?.revision) || 1;
   setProjectIdLocal(id);
   return {
@@ -308,7 +309,7 @@ function createLocalPersistence(project) {
     },
     async createProject(data, projectName) {
       id = 'local-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
-      name = projectName || '本地项目';
+      name = projectName || tr('本地项目');
       revision = 1;
       setProjectIdLocal(id);
       const doc = { id, name, revision, data, updatedAt: new Date().toISOString() };
@@ -325,7 +326,7 @@ async function createInitialBackendProject(localState) {
   return jsonFetch('/api/projects', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: state.projectName || '未命名项目', data }),
+    body: JSON.stringify({ name: state.projectName || tr('未命名项目'), data }),
   });
 }
 
@@ -346,7 +347,7 @@ export async function bootstrapStorage() {
       data.showNormals = localState.showNormals !== false;
       await cacheProject({
         id: persistence.getProjectId(),
-        name: '单页版迁移项目',
+        name: tr('单页版迁移项目'),
         revision: 1,
         updatedAt: new Date().toISOString(),
         data,
@@ -426,7 +427,7 @@ export async function listStorageProjects() {
   if (!current) return [];
   return [withLastOpened({
     id: current.id,
-    name: current.name || '本地项目',
+    name: current.name || tr('本地项目'),
     revision: current.revision || 1,
     updatedAt: current.updatedAt || '',
     lastOpenedAt: current.lastOpenedAt || null,
@@ -465,7 +466,7 @@ export async function activateStoredProject(projectId) {
  * 不覆盖已有项目；名称冲突时自动加 (导入) 后缀。
  */
 export async function createImportedProject(name, data) {
-  const base = String(name || '').trim() || '导入的项目';
+  const base = String(name || '').trim() || tr('导入的项目');
   const available = await backendAvailable();
   if (available) {
     // 后端版保持多项目：名称冲突时加 (导入) 后缀。
@@ -474,8 +475,8 @@ export async function createImportedProject(name, data) {
     const names = new Set(projects.map((item) => String(item.name || '')));
     let finalName = base;
     if (names.has(finalName)) {
-      finalName = base + ' (导入)';
-      for (let i = 2; names.has(finalName); i += 1) finalName = base + ' (导入 ' + i + ')';
+      finalName = base + ' ' + tr('(导入)');
+      for (let i = 2; names.has(finalName); i += 1) finalName = base + ' ' + tr`(导入 ${i})`;
     }
     const result = await jsonFetch('/api/projects', {
       method: 'POST',
@@ -498,7 +499,7 @@ export async function overwriteCurrentLocalProject(name, data) {
   const now = new Date().toISOString();
   const doc = {
     id,
-    name: String(name || '').trim() || (current && current.name) || '本地项目',
+    name: String(name || '').trim() || (current && current.name) || tr('本地项目'),
     revision: (current && Number(current.revision) || 0) + 1,
     data,
     updatedAt: now,

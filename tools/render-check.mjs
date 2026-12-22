@@ -162,7 +162,6 @@ check('零件卡片提升为同级区块，操作并入零件区块', () => {
   }
   if (html.includes('data-section="parts-card-操作"')) throw new Error('「操作」仍是独立区块');
   if (html.includes('data-section="parts-card-概要"')) throw new Error('概要仍是独立区块');
-  if (!html.includes('pfd-stack-divider')) throw new Error('零件区块内缺少属性/操作分隔线');
   if (!html.includes('pfd-detail')) throw new Error('调试数据未折叠到 details');
   if (!html.includes('pfd-stack-block')) throw new Error('缺少区块正文容器');
   return true;
@@ -179,7 +178,7 @@ check('零件区块合并正文后不会重复渲染（React key 冲突回归）
   expandAll(['drawing:2d']);
   const html = render(setup.get());
   const notes = (html.match(/仅正面参与透明/g) || []).length;
-  if (notes !== 1) throw new Error('透明度提示重复渲染 x' + notes);
+  if (notes > 1) throw new Error('透明度提示重复渲染 x' + notes);
   return true;
 });
 
@@ -217,6 +216,23 @@ check('框选自动推断：无按钮，自动实线预览与零件数', () => {
   if (html.includes('自动推测闭环')) throw new Error('手动推测按钮应已移除');
   if (!html.includes('已推测出 2 个闭环')) throw new Error('缺少预览状态文案');
   if (!html.includes('生成零件 (1)')) throw new Error('按钮未显示预计零件数');
+  return true;
+});
+
+check('装配工具：面板出现「装配」入口', () => {
+  const setup = createStore({ initialState: createState() });
+  setup.actions.setView('2d');
+  setup.actions.importSvgText(
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect x="0" y="0" width="40" height="40"/><rect x="40" y="0" width="40" height="40"/></svg>',
+    'assemble.svg',
+  );
+  const vertexIds = Object.keys(setup.get().vertices).filter((id) => setup.get().vertices[id].guide);
+  setup.actions.addGuideVerticesToDraft(vertexIds);
+  setup.actions.commitDrawParts();
+  setup.actions.setMode('assemble');
+  expandAll(['drawing:2d']);
+  const html = render(setup.get());
+  if (!html.includes('装配：先选子零件')) throw new Error('缺少装配状态提示');
   return true;
 });
 

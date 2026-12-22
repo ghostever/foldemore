@@ -7,6 +7,7 @@
 
 import { clamp, matrixFromArray } from './geom.js';
 import { createTimeline, normalizeTimeline } from './timeline.js';
+import { createStepAnimation, normalizeStepAnimation, compactStepAnimation, expandStepAnimation, STEP_PROTOCOL_VERSION } from './steps.js';
 import { facePointToImageUV, imageUVToFace } from './texture.js';
 
 export const DEFAULT_GLOBAL_STEP = 360; // 1° per step at the default 360 divisions
@@ -453,6 +454,19 @@ export function normalizeShowGrid(value) {
   return normalizeBoolean(value, true);
 }
 
+export const DEFAULT_GRID_STEP = 10;
+/** 图纸网格吸附间距：正数，单位与模型一致；默认 10。 */
+export function normalizeGridStep(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_GRID_STEP;
+  return Math.min(100000, Math.max(0.001, n));
+}
+
+/** `state.gridSnap`: 是否吸附到图纸网格；默认 true。 */
+export function normalizeGridSnap(value) {
+  return normalizeBoolean(value, true);
+}
+
 /**
  * Normalize the global thickness: a finite non-negative number is kept
  * (including explicit 0 = zero-thickness sheet mode); missing / invalid values
@@ -490,7 +504,7 @@ const MODES = ['select', 'draw', 'assignHinge', 'bindParent', 'fold', 'calibrate
 /* Workspace / independent pose maps                                  */
 /* ------------------------------------------------------------------ */
 
-export const WORKSPACES = ['drawing', 'free', 'animation'];
+export const WORKSPACES = ['drawing', 'free', 'animation', 'steps'];
 
 /** 工作模式：图纸 / 自由 / 动画；旧数据从 view 推断，assembly 迁移为 free。 */
 export function normalizeWorkspace(value, view) {
@@ -559,6 +573,8 @@ export function createState() {
     hoverEdgeId: null,
     hoverVertexId: null,
     bindParentId: null,
+    followFollowerIds: [],
+    assembleRebindPrompt: null, // 装配时点已有其它父件的零件：提示改绑确认
     drawContours: [],
     inferredRings: [], // 自动推测的闭环（实线预览，未生成前可检查；不持久化）
     inferredEdgeIds: [], // 推测闭环对应的参考线边（用于实线高亮，不持久化）
@@ -588,8 +604,10 @@ export function createState() {
     snapshots: [],
     snapshotDuration: DEFAULT_SNAPSHOT_DURATION,
     timeline: createTimeline(),
+    stepAnimation: createStepAnimation(),
     freePose: {},
     animationPose: {},
+    stepsPose: {},
     worldOffset: [0, 0, 0],
     globalThickness: DEFAULT_GLOBAL_THICKNESS,
     globalStep: DEFAULT_GLOBAL_STEP,
@@ -598,6 +616,8 @@ export function createState() {
     texture: createTextureState(),
     colors: { ...DEFAULT_COLORS },
     showGrid: true,
+    gridStep: DEFAULT_GRID_STEP,
+    gridSnap: true,
     showGuides: true,
     svgCurveSegments: DEFAULT_SVG_CURVE_SEGMENTS,
     referenceMeta: null,
@@ -664,6 +684,7 @@ export function bakeWorldOffsetState(value) {
   }
   addToPoseMap(out.freePose);
   addToPoseMap(out.animationPose);
+  addToPoseMap(out.stepsPose);
   if (Array.isArray(out.snapshots)) {
     for (const snap of out.snapshots) {
       const poses = snap && snap.poses;
@@ -805,6 +826,10 @@ function sanitizeRings(rings) {
   return out;
 }
 
+function normalizeLinkKind(value) {
+  return value === 'follow' ? 'follow' : 'fold';
+}
+
 function serializePart(part, globalStep) {
   const p = part && typeof part === 'object' ? part : {};
   return {
@@ -813,6 +838,7 @@ function serializePart(part, globalStep) {
     edgeIds: Array.isArray(p.edgeIds) ? p.edgeIds.map(String) : [],
     hingeEdgeId: typeof p.hingeEdgeId === 'string' ? p.hingeEdgeId : null,
     parentId: typeof p.parentId === 'string' ? p.parentId : null,
+    linkKind: normalizeLinkKind(p.linkKind),
     childrenIds: Array.isArray(p.childrenIds) ? p.childrenIds.map(String) : [],
     baseMatrix: matrixFromArray(p.baseMatrix),
     foldStep: clampFoldStep(p.foldStep, globalStep),
@@ -873,8 +899,9 @@ export function serializeState(state) {
   if (s.view === '3d' && workspace === 'drawing') workspace = 'free';
   const freePose = normalizePoseMap(s.freePose, parts, gs);
   const animationPose = normalizePoseMap(s.animationPose, parts, gs);
+  const stepsPose = normalizePoseMap(s.stepsPose, parts, gs);
   // 当前工作模式的实时姿态写入对应映射，避免未切换模式时保存丢姿态。
-  const activePose = workspace === 'free' ? freePose : workspace === 'animation' ? animationPose : null;
+  const activePose = workspace === 'free' ? freePose : workspace === 'animation' ? animationPose : workspace === 'steps' ? stepsPose : null;
   if (activePose) {
     for (const id of Object.keys(parts)) {
       activePose[id] = capturePoseEntry(parts[id], gs);
@@ -887,6 +914,7 @@ export function serializeState(state) {
     workspace,
     freePose,
     animationPose,
+    stepsPose,
     worldOffset: normalizeWorldOffset(s.worldOffset),
     mode: MODES.includes(s.mode) ? s.mode : 'select',
     drawContours: Array.isArray(s.drawContours)
@@ -916,9 +944,12 @@ export function serializeState(state) {
     unit: normalizeModelUnit(s.unit),
     calibrated: s.calibrated === true,
     calibrationScale: normalizeCalibrationScale(s.calibrationScale),
+    // 老项目的「历史比例未知」必须随项目保存/另存一起保留，否则回退值 1 会被误当成已知比例。
+    calibrationScaleUnknown: s.calibrated === true && s.calibrationScaleUnknown === true,
     snapshots: normalizeSnapshots(s.snapshots),
     snapshotDuration: normalizeSnapshotDuration(s.snapshotDuration),
     timeline: normalizeTimeline(s.timeline),
+    stepAnimation: compactStepAnimation(s.stepAnimation, { ...s, parts }),
     globalThickness: normalizeGlobalThickness(s.globalThickness),
     globalStep: gs,
     foldStepIncrement: normalizeFoldStepIncrement(s.foldStepIncrement),
@@ -926,6 +957,8 @@ export function serializeState(state) {
     texture: normalizeTextureState(s.texture),
     colors: resolveColors(s.colors),
     showGrid: normalizeShowGrid(s.showGrid),
+    gridStep: normalizeGridStep(s.gridStep),
+    gridSnap: normalizeGridSnap(s.gridSnap),
     svgCurveSegments: normalizeSvgCurveSegments(s.svgCurveSegments),
     referenceMeta: normalizeReferenceMeta(s.referenceMeta),
     referenceImage: normalizeReferenceImage(s.referenceImage),
@@ -996,6 +1029,7 @@ export function deserializeState(obj) {
         ? p.hingeEdgeId
         : null,
       parentId: typeof p.parentId === 'string' ? p.parentId : null,
+      linkKind: normalizeLinkKind(p.linkKind),
       childrenIds: Array.isArray(p.childrenIds) ? p.childrenIds.map(String) : [],
       baseMatrix: matrixFromArray(p.baseMatrix),
       foldStep: 0,
@@ -1034,6 +1068,7 @@ export function deserializeState(obj) {
   const freeFallback = freeRaw && typeof freeRaw === 'object' ? 'reset' : 'current';
   const freePose = normalizePoseMap(freeRaw, parts, globalStep, freeFallback);
   const animationPose = normalizePoseMap(obj.animationPose, parts, globalStep, 'reset');
+  const stepsPose = normalizePoseMap(obj.stepsPose, parts, globalStep, 'reset');
   if (workspace === 'free') {
     for (const id of Object.keys(parts)) {
       const pose = freePose[id];
@@ -1044,6 +1079,13 @@ export function deserializeState(obj) {
   } else if (workspace === 'animation') {
     for (const id of Object.keys(parts)) {
       const pose = animationPose[id];
+      if (!pose) continue;
+      parts[id].foldStep = clampFoldStep(pose.foldStep, globalStep);
+      parts[id].freeMatrix = normalizeFreeMatrix(pose.freeMatrix);
+    }
+  } else if (workspace === 'steps') {
+    for (const id of Object.keys(parts)) {
+      const pose = stepsPose[id];
       if (!pose) continue;
       parts[id].foldStep = clampFoldStep(pose.foldStep, globalStep);
       parts[id].freeMatrix = normalizeFreeMatrix(pose.freeMatrix);
@@ -1064,6 +1106,7 @@ export function deserializeState(obj) {
     workspace,
     freePose,
     animationPose,
+    stepsPose,
     worldOffset: normalizeWorldOffset(obj.worldOffset),
     mode: MODES.includes(obj.mode) ? obj.mode : 'select',
     inferredRings: [], // 推测预览不持久化，载入项目时清空
@@ -1105,10 +1148,14 @@ export function deserializeState(obj) {
     calibrationScale: normalizeCalibrationScale(obj.calibrationScale),
     calibrationScaleUnknown:
       obj.calibrated === true &&
-      !(Number.isFinite(Number(obj.calibrationScale)) && Number(obj.calibrationScale) > 0),
+      (obj.calibrationScaleUnknown === true ||
+        !(Number.isFinite(Number(obj.calibrationScale)) && Number(obj.calibrationScale) > 0)),
     snapshots: normalizeSnapshots(obj.snapshots),
     snapshotDuration: normalizeSnapshotDuration(obj.snapshotDuration),
     timeline: normalizeTimeline(obj.timeline),
+    stepAnimation: obj.stepAnimation && obj.stepAnimation.version === STEP_PROTOCOL_VERSION
+      ? expandStepAnimation(obj.stepAnimation, { parts })
+      : createStepAnimation(),
     globalThickness: normalizeGlobalThickness(obj.globalThickness),
     globalStep,
     foldStepIncrement: normalizeFoldStepIncrement(obj.foldStepIncrement),
@@ -1116,6 +1163,8 @@ export function deserializeState(obj) {
     texture: normalizeTextureState(obj.texture),
     colors: resolveColors(obj.colors),
     showGrid: normalizeShowGrid(obj.showGrid),
+    gridStep: normalizeGridStep(obj.gridStep),
+    gridSnap: normalizeGridSnap(obj.gridSnap),
     svgCurveSegments: normalizeSvgCurveSegments(obj.svgCurveSegments),
     referenceMeta: normalizeReferenceMeta(obj.referenceMeta),
     referenceImage: normalizeReferenceImage(obj.referenceImage),

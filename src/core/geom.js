@@ -364,6 +364,45 @@ export function matrixFromTranslation(x = 0, y = 0, z = 0) {
 }
 
 /**
+ * 4×4 列主序矩阵求逆；不可逆（行列式为 0）时返回 null。
+ * 仅用于装配/跟随的局部矩阵烘焙，数值规模很小。
+ * @returns {number[] | null}
+ */
+export function matrixInvert(m) {
+  const src = Array.isArray(m) ? m : Array.from(m || []);
+  if (src.length !== 16 || src.some((value) => !Number.isFinite(value))) return null;
+  // 行主序增广矩阵：左边原矩阵，右边单位阵。
+  const a = [];
+  for (let r = 0; r < 4; r += 1) {
+    a.push([
+      src[r], src[4 + r], src[8 + r], src[12 + r],
+      r === 0 ? 1 : 0, r === 1 ? 1 : 0, r === 2 ? 1 : 0, r === 3 ? 1 : 0,
+    ]);
+  }
+  for (let col = 0; col < 4; col += 1) {
+    let pivot = col;
+    for (let r = col + 1; r < 4; r += 1) {
+      if (Math.abs(a[r][col]) > Math.abs(a[pivot][col])) pivot = r;
+    }
+    if (Math.abs(a[pivot][col]) < 1e-12) return null;
+    if (pivot !== col) [a[pivot], a[col]] = [a[col], a[pivot]];
+    const div = a[col][col];
+    for (let c = 0; c < 8; c += 1) a[col][c] /= div;
+    for (let r = 0; r < 4; r += 1) {
+      if (r === col) continue;
+      const factor = a[r][col];
+      if (Math.abs(factor) < 1e-15) continue;
+      for (let c = 0; c < 8; c += 1) a[r][c] -= factor * a[col][c];
+    }
+  }
+  const out = new Array(16).fill(0);
+  for (let r = 0; r < 4; r += 1) {
+    for (let c = 0; c < 4; c += 1) out[c * 4 + r] = a[r][4 + c];
+  }
+  return out;
+}
+
+/**
  * Rotation about the line through the origin with in-plane direction
  * `axis = [ax, ay]` (i.e. the 3D axis `(ax, ay, 0)`), right-hand rule.
  * @param {Vec2} axis

@@ -40,6 +40,8 @@ import {
   DEFAULT_UI_COLORS,
   isPartVisibleInTree,
   normalizeCalibrationScale,
+  normalizeGridSnap,
+  normalizeGridStep,
 } from '../core/model.js';
 import { parseSvg, splitAndMerge } from '../core/svg.js';
 import { normalizeGuideGraph } from '../core/guide-clean.js';
@@ -57,8 +59,11 @@ import {
   sampleTimeline,
   composeFreeMatrix,
 } from '../core/timeline.js';
+import { normalizeStepAnimation } from '../core/steps.js';
 import { canBind, attachChild, detachChild } from '../core/hierarchy.js';
-import { EPS, nearestVertex } from '../core/geom.js';
+import { inferAssemblyHinge } from '../core/assemble.js';
+import { EPS, matrixIdentity, nearestVertex } from '../core/geom.js';
+import { tr } from './messages.js';
 
 export const STORAGE_KEY = 'paper-fold-designer:v1';
 export const PART_ID = 'paper-fold';
@@ -777,24 +782,24 @@ function referenceImportScale(state) {
 function referenceImportNote(state, scale) {
   if (!state || state.calibrated !== true) return '';
   if (state.calibrationScaleUnknown === true) {
-    return '；项目已校准但历史比例未知，参考层按原始尺寸导入，可用参考图缩放对齐';
+    return tr('；项目已校准但历史比例未知，参考层按原始尺寸导入，可用参考图缩放对齐');
   }
-  return `；参考层已按校准比例 ×${scale.toFixed(4)} 导入`;
+  return tr`；参考层已按校准比例 ×${scale.toFixed(4)} 导入`;
 }
 
 function guideCleanSummary(stats) {
-  if (!stats) return '无需整理';
+  if (!stats) return tr('无需整理');
   const parts = [];
-  if (stats.mergedVertices) parts.push(`合并 ${stats.mergedVertices} 个共线点`);
-  if (stats.weldedVertices) parts.push(`焊接 ${stats.weldedVertices} 个近重合点`);
-  if (stats.splitCuts) parts.push(`拆分 ${stats.splitCuts} 处贴合点`);
-  return parts.length > 0 ? parts.join('、') : '无需整理';
+  if (stats.mergedVertices) parts.push(tr`合并 ${stats.mergedVertices} 个共线点`);
+  if (stats.weldedVertices) parts.push(tr`焊接 ${stats.weldedVertices} 个近重合点`);
+  if (stats.splitCuts) parts.push(tr`拆分 ${stats.splitCuts} 处贴合点`);
+  return parts.length > 0 ? parts.join('、') : tr('无需整理');
 }
 
 function guideCleanNote(stats) {
   if (!stats) return '';
   if (!stats.mergedVertices && !stats.splitCuts) return '';
-  return `；参考线整理：${guideCleanSummary(stats)}`;
+  return tr`；参考线整理：${guideCleanSummary(stats)}`;
 }
 
 function removeGuideLayer(state) {
@@ -1098,11 +1103,12 @@ function switchWorkspaceInDraft(s, target) {
   };
   if (s.workspace === 'free') saveCurrent('freePose');
   else if (s.workspace === 'animation') saveCurrent('animationPose');
+  else if (s.workspace === 'steps') saveCurrent('stepsPose');
 
   s.workspace = normalized;
   s.view = normalized === 'drawing' ? '2d' : '3d';
   if (normalized !== 'drawing') {
-    const key = normalized === 'animation' ? 'animationPose' : 'freePose';
+    const key = normalized === 'animation' ? 'animationPose' : normalized === 'steps' ? 'stepsPose' : 'freePose';
     const map = normalizePoseMap(s[key], s.parts, s.globalStep, 'reset');
     s[key] = map;
     for (const id of Object.keys(s.parts || {})) {
@@ -1132,10 +1138,12 @@ function switchWorkspaceInDraft(s, target) {
   s.isolatePartIds = [];
   s.status =
     normalized === 'drawing'
-      ? '已切换到图纸模式'
+      ? tr('已切换到图纸模式')
       : normalized === 'free'
-        ? '已切换到装配模式'
-        : '已切换到动画模式';
+        ? tr('已切换到装配模式')
+        : normalized === 'steps'
+          ? tr('已切换到步骤模式')
+          : tr('已切换到动画模式');
   return true;
 }
 
@@ -1380,6 +1388,7 @@ function appendPartsFromGroups(state, groups) {
       edgeIds,
       hingeEdgeId: null,
       parentId: null,
+      linkKind: 'fold',
       childrenIds: [],
       baseMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
       foldStep: 0,
@@ -1461,21 +1470,21 @@ function compactGuideSelectionStatus(info) {
 
 function guideSelectionStatusText(status) {
   if (!status || (status.selectedCount === 0 && status.selectedEdgeCount === 0)) {
-    return '选择点：框选/点选 SVG，拖拽框选顶点，单击点或边';
+    return tr('选择点：框选/点选 SVG，拖拽框选顶点，单击点或边');
   }
   const parts = [];
-  if (status.selectedCount > 0) parts.push(`已选 ${status.selectedCount} 个顶点`);
-  if (status.selectedEdgeCount > 0) parts.push(`已选 ${status.selectedEdgeCount} 条边`);
-  if (status.selectedCount === 0 && status.selectedEdgeCount === 0) parts.push('未选中');
-  parts.push(`${status.edgeCount} 条有效边`);
-  if (status.mergedVertexCount > 0) parts.push(`合并 ${status.mergedVertexCount} 个重合点`);
-  if (status.ok) parts.push(`${status.cycleCount} 个闭环`);
-  else if (status.error === 'branch') parts.push(`分叉点 ${status.branch.length}`);
-  else if (status.error === 'open-chain') parts.push(`开放端点 ${status.open.length}`);
-  else if (status.error === 'no-edges') parts.push('没有有效边');
-  if (status.ignoredEdgeCount > 0) parts.push(`忽略 ${status.ignoredEdgeCount} 条悬边/桥`);
+  if (status.selectedCount > 0) parts.push(tr`已选 ${status.selectedCount} 个顶点`);
+  if (status.selectedEdgeCount > 0) parts.push(tr`已选 ${status.selectedEdgeCount} 条边`);
+  if (status.selectedCount === 0 && status.selectedEdgeCount === 0) parts.push(tr('未选中'));
+  parts.push(tr`${status.edgeCount} 条有效边`);
+  if (status.mergedVertexCount > 0) parts.push(tr`合并 ${status.mergedVertexCount} 个重合点`);
+  if (status.ok) parts.push(tr`${status.cycleCount} 个闭环`);
+  else if (status.error === 'branch') parts.push(tr`分叉点 ${status.branch.length}`);
+  else if (status.error === 'open-chain') parts.push(tr`开放端点 ${status.open.length}`);
+  else if (status.error === 'no-edges') parts.push(tr('没有有效边'));
+  if (status.ignoredEdgeCount > 0) parts.push(tr`忽略 ${status.ignoredEdgeCount} 条悬边/桥`);
   if (Array.isArray(status.autoClosed) && status.autoClosed.length > 0) {
-    parts.push(`自动闭合 ${status.autoClosed.length} 个缺口`);
+    parts.push(tr`自动闭合 ${status.autoClosed.length} 个缺口`);
   }
   return parts.join(' · ');
 }
@@ -1723,11 +1732,11 @@ function recordHistory(options = {}) {
       }
       if (persistence && typeof persistence.save === 'function') {
         return persistence.save(data).catch((err) => {
-          console.error('[paper-fold] 磁盘保存失败', err);
+          console.error(tr('[paper-fold] 磁盘保存失败'), err);
         });
       }
     } catch (err) {
-      console.error('[paper-fold] 保存失败', err);
+      console.error(tr('[paper-fold] 保存失败'), err);
     }
     return Promise.resolve();
   }
@@ -1753,7 +1762,10 @@ function recordHistory(options = {}) {
   /** 可见零件才允许选择：自身或任一祖先隐藏都不可选、不可操作。 */
   function selectablePart(s, id) {
     const part = s && s.parts ? s.parts[id] : null;
-    return !!part && isPartVisibleInTree(s.parts, id);
+    if (!part) return false;
+    // 步骤工作区由舞台集合控制可见性，交给 scene 的 stage override 决定拾取。
+    if (s.workspace === 'steps') return true;
+    return isPartVisibleInTree(s.parts, id);
   }
 
   /**
@@ -1840,7 +1852,7 @@ function recordHistory(options = {}) {
       }, { history: false });
     },
     setWorkspace(workspace) {
-      if (!['drawing', 'free', 'animation'].includes(workspace)) {
+      if (!['drawing', 'free', 'animation', 'steps'].includes(workspace)) {
         return { ok: false, error: 'bad-workspace' };
       }
       edit((s) => {
@@ -1849,7 +1861,7 @@ function recordHistory(options = {}) {
       return { ok: true, workspace };
     },
     setMode(mode) {
-      const allowed = ['select', 'draw', 'edit', 'selectPoints', 'erase', 'assignHinge', 'bindParent', 'fold', 'calibrate', 'measure'];
+      const allowed = ['select', 'draw', 'edit', 'selectPoints', 'erase', 'assignHinge', 'bindParent', 'assemble', 'followTarget', 'fold', 'calibrate', 'measure'];
       if (!allowed.includes(mode)) return;
       edit((s) => {
         if (mode !== 'draw' && s.drawResume) {
@@ -1869,6 +1881,8 @@ function recordHistory(options = {}) {
         s.editEdgeHover = null;
         s.editEdgeSelection = null;
         if (mode !== 'bindParent') s.bindParentId = null;
+        if (mode !== 'assemble') s.assembleRebindPrompt = null;
+        if (mode !== 'followTarget') s.followFollowerIds = [];
         if (mode === 'bindParent') {
           s.bindParentId = null;
           refreshBindCandidates(s);
@@ -1891,7 +1905,7 @@ function recordHistory(options = {}) {
           s.measureHoverSnap = null;
           s.measureHoverEdgeId = null;
         }
-        s.status = MODE_HINTS[mode] || s.status;
+        s.status = modeHint(mode) || s.status;
       }, { history: false });
     },
     /** 进入尺寸校准：图纸视图选两点并输入真实距离。 */
@@ -1906,7 +1920,7 @@ function recordHistory(options = {}) {
         s.hoverVertexId = null;
         s.hoverEdgeId = null;
         s.hoverPartId = null;
-        s.status = '尺寸校准：点击第一个点（可吸附顶点/线段）';
+        s.status = tr('尺寸校准：点击第一个点（可吸附顶点/线段）');
       });
       return { ok: true };
     },
@@ -1925,7 +1939,7 @@ function recordHistory(options = {}) {
         s.hoverVertexId = null;
         s.hoverEdgeId = null;
         s.hoverPartId = null;
-        s.status = '测量：点击第一个点（自动吸附零件端点/边线）';
+        s.status = tr('测量：点击第一个点（自动吸附零件端点/边线）');
       });
       return { ok: true };
     },
@@ -1948,11 +1962,11 @@ function recordHistory(options = {}) {
         s.measureHoverEdgeId = null;
         s.snapVertexId = snapType === 'vertex' ? (snapId || null) : null;
         if (next.length === 1) {
-          s.status = '测量：点击第二个点';
+          s.status = tr('测量：点击第二个点');
         } else {
           const len = Math.hypot(next[1][0] - next[0][0], next[1][1] - next[0][1]);
           const real = s.calibrated === true && s.unit === 'mm';
-          s.status = `测量：${len.toFixed(2)} ${real ? 'mm' : '模型单位（未校准）'}`;
+          s.status = tr`测量：${len.toFixed(2)} ${real ? 'mm' : '模型单位（未校准）'}`;
         }
       });
       return { ok: true, points: next };
@@ -1985,7 +1999,7 @@ function recordHistory(options = {}) {
         s.measureHoverSnap = null;
         s.measureHoverEdgeId = null;
         s.snapVertexId = null;
-        s.status = '已取消测量';
+        s.status = tr('已取消测量');
       });
       return { ok: true };
     },
@@ -2003,8 +2017,8 @@ function recordHistory(options = {}) {
         s.snapVertexId = snapVertexId || null;
         s.status =
           next.length === 1
-            ? '尺寸校准：点击第二个点'
-            : '尺寸校准：请输入这两点的真实距离';
+            ? tr('尺寸校准：点击第二个点')
+            : tr('尺寸校准：请输入这两点的真实距离');
       });
       return { ok: true, points: next };
     },
@@ -2019,12 +2033,12 @@ function recordHistory(options = {}) {
     },
     cancelCalibration() {
       if (state.mode !== 'calibrate' && !(state.calibrationPoints || []).length) return { ok: true };
-      edit((s) => {
+      update((s) => {
         s.mode = 'select';
         s.calibrationPoints = [];
         s.calibrationHover = null;
         s.snapVertexId = null;
-        s.status = '已取消尺寸校准';
+        s.status = tr('已取消尺寸校准');
       });
       return { ok: true };
     },
@@ -2060,12 +2074,12 @@ function recordHistory(options = {}) {
       edit((s) => {
         if (scaleTarget === 'reference') {
           scaleReferenceLayer(s, factor, referenceAnchor);
-          s.status = `参考图校准完成：参考图缩放 ×${factor.toFixed(4)}（${realMm.toFixed(2)} mm），零件与模型单位未改动`;
+          s.status = tr`参考图校准完成：参考图缩放 ×${factor.toFixed(4)}（${realMm.toFixed(2)} mm），零件与模型单位未改动`;
         } else {
           scaleModel(s, factor, anchor, { skipReference: scaleTarget === 'model' });
           s.status = scaleTarget === 'both'
-            ? `尺寸校准完成：图纸与参考层一起缩放 ×${factor.toFixed(4)}（${realMm.toFixed(2)} mm），厚度同步换算`
-            : `尺寸校准完成：${realMm.toFixed(2)} mm，缩放 ×${factor.toFixed(4)}（参考层未改动）；厚度已按比例换算`;
+            ? tr`尺寸校准完成：图纸与参考层一起缩放 ×${factor.toFixed(4)}（${realMm.toFixed(2)} mm），厚度同步换算`
+            : tr`尺寸校准完成：${realMm.toFixed(2)} mm，缩放 ×${factor.toFixed(4)}（参考层未改动）；厚度已按比例换算`;
         }
         s.mode = 'select';
         s.calibrationPoints = [];
@@ -2100,7 +2114,7 @@ function recordHistory(options = {}) {
           upsertTimelineKey(cameraTrack.channels.camera, at, cam, 'camera');
         }
         s.timeline = normalizeTimeline(timeline);
-        s.status = `已记录关键帧 @ ${at.toFixed(2)}s`;
+        s.status = tr`已记录关键帧 @ ${at.toFixed(2)}s`;
       });
       return { ok: true, time: at };
     },
@@ -2136,7 +2150,7 @@ function recordHistory(options = {}) {
           count += 1;
         }
         s.timeline = normalizeTimeline(timeline);
-        s.status = `已添加关键帧 @ ${at.toFixed(2)}s（${rootCount} 个装配组${cam ? ' + 镜头' : ''}）`;
+        s.status = tr`已添加关键帧 @ ${at.toFixed(2)}s（${rootCount} 个装配组${cam ? ' + 镜头' : ''}）`;
       });
       return { ok: true, time: at, count, roots: rootCount };
     },
@@ -2158,7 +2172,7 @@ function recordHistory(options = {}) {
         const track = ensureRootTimelineTrack(timeline, rootPartId);
         upsertTimelineKey(track.channels[channel], at, captured[channel], channel);
         s.timeline = normalizeTimeline(timeline);
-        s.status = `已记录${channel}关键帧 @ ${at.toFixed(2)}s`;
+        s.status = tr`已记录${channel}关键帧 @ ${at.toFixed(2)}s`;
       });
       return { ok: true, time: at };
     },
@@ -2173,7 +2187,7 @@ function recordHistory(options = {}) {
         const track = ensureCameraTimelineTrack(timeline);
         upsertTimelineKey(track.channels.camera, at, cam, 'camera');
         s.timeline = normalizeTimeline(timeline);
-        s.status = `已记录镜头关键帧 @ ${at.toFixed(2)}s`;
+        s.status = tr`已记录镜头关键帧 @ ${at.toFixed(2)}s`;
       });
       return { ok: true, time: at };
     },
@@ -2219,7 +2233,7 @@ function recordHistory(options = {}) {
           ...s.parts[rootId],
           freeMatrix: normalizeFreeMatrix(composeFreeMatrix(position, rotation)),
         };
-        s.status = `已载入关键帧到当前姿态 @ ${at.toFixed(2)}s`;
+        s.status = tr`已载入关键帧到当前姿态 @ ${at.toFixed(2)}s`;
       }, { history: false });
       return { ok: true };
     },
@@ -2262,7 +2276,7 @@ function recordHistory(options = {}) {
             freeMatrix: normalizeFreeMatrix(composeFreeMatrix(position, rotation)),
           };
         }
-        s.status = `已套用${channel === 'pose' ? '铰链' : channel === 'position' ? '位置' : channel === 'rotation' ? '旋转' : '镜头'}关键帧到当前姿态 @ ${at.toFixed(2)}s`;
+        s.status = tr`已套用${channel === 'pose' ? '铰链' : channel === 'position' ? '位置' : channel === 'rotation' ? '旋转' : '镜头'}关键帧到当前姿态 @ ${at.toFixed(2)}s`;
       }, { history: false });
       return { ok: true };
     },
@@ -2280,7 +2294,7 @@ function recordHistory(options = {}) {
         const targetChannel = target && target.channels ? target.channels[channel] : null;
         if (targetChannel) targetChannel.keys = targetChannel.keys.filter((key) => key.id !== keyId);
         s.timeline = next;
-        s.status = '已删除关键帧';
+        s.status = tr('已删除关键帧');
       });
       return { ok: true };
     },
@@ -2300,12 +2314,12 @@ function recordHistory(options = {}) {
             }
           }
           s.timeline = normalizeTimeline(next);
-          s.status = '已清空镜头轨道关键帧';
+          s.status = tr('已清空镜头轨道关键帧');
           return;
         }
         next.tracks = next.tracks.filter((item) => item.id !== trackId);
         s.timeline = next;
-        s.status = '已删除轨道';
+        s.status = tr('已删除轨道');
       });
       return { ok: true };
     },
@@ -2332,7 +2346,7 @@ function recordHistory(options = {}) {
           count += before - channelData.keys.length;
         }
         s.timeline = normalizeTimeline(next);
-        s.status = `已删除 ${count} 个关键帧`;
+        s.status = tr`已删除 ${count} 个关键帧`;
       });
       return { ok: true, count };
     },
@@ -2347,7 +2361,7 @@ function recordHistory(options = {}) {
         if (!key) return;
         key.time = at;
         s.timeline = normalizeTimeline(next);
-        s.status = `已移动关键帧至 ${at.toFixed(2)}s`;
+        s.status = tr`已移动关键帧至 ${at.toFixed(2)}s`;
       });
       return { ok: true, time: at };
     },
@@ -2371,7 +2385,7 @@ function recordHistory(options = {}) {
           count += 1;
         }
         s.timeline = normalizeTimeline(next);
-        s.status = `已移动 ${count} 个关键帧`;
+        s.status = tr`已移动 ${count} 个关键帧`;
       });
       return { ok: true, count };
     },
@@ -2380,14 +2394,19 @@ function recordHistory(options = {}) {
       const nextDuration = Math.min(3600, Math.max(0.1, Number(seconds) || 5));
       edit((s) => {
         s.timeline = normalizeTimeline({ ...s.timeline, duration: nextDuration });
-        s.status = `时间轴时长 ${nextDuration.toFixed(1)}s`;
+        s.status = tr`时间轴时长 ${nextDuration.toFixed(1)}s`;
       });
       return { ok: true, duration: nextDuration };
     },
 
-    /** 把某个时间点的时间轴采样写回零件；镜头由 scene/UI 单独处理。 */
-    applyTimelineTime(time) {
-      const frame = sampleTimeline(state.timeline, time, state);
+    /**
+     * 把某个时间点的时间轴采样写回零件；镜头由 scene/UI 单独处理。
+     * sourceTimeline 可传入步骤层编译的只读时间轴；options.visibility=false 时
+     * 不把可见性写回文档（步骤预览用场景舞台覆盖恢复）。
+     */
+    applyTimelineTime(time, sourceTimeline = null, options = {}) {
+      const timelineSource = sourceTimeline || state.timeline;
+      const frame = sampleTimeline(timelineSource, time, state);
       edit((s) => {
         for (const id of Object.keys(frame.parts)) {
           const part = s.parts[id];
@@ -2400,8 +2419,41 @@ function recordHistory(options = {}) {
           if (override.freeMatrix) next.freeMatrix = normalizeFreeMatrix(override.freeMatrix);
           s.parts[id] = next;
         }
+        if (frame.visibility && options.visibility !== false) {
+          for (const rootId of Object.keys(frame.visibility)) {
+            const root = s.parts[rootId];
+            if (!root) continue;
+            s.parts[rootId] = { ...root, visible: frame.visibility[rootId] !== false };
+          }
+        }
       }, { history: false });
       return { ok: true, frame };
+    },
+
+    /** 步骤层整体替换（增删改步骤由 UI 用纯函数算出新对象）。 */
+    setStepAnimation(next, statusText = '') {
+      edit((s) => {
+        s.stepAnimation = normalizeStepAnimation(next, s);
+        if (statusText) s.status = statusText;
+      });
+      return { ok: true, stepAnimation: state.stepAnimation };
+    },
+
+    /** 编辑选中步骤时的自动回写：不新增撤销步，由原姿态编辑的历史步负责恢复。 */
+    updateStepAnimationLive(next) {
+      edit((s) => {
+        s.stepAnimation = normalizeStepAnimation(next, s);
+      }, { history: false });
+      return { ok: true };
+    },
+
+    /** 覆盖式导出：把完整时间轴一次性替换为编译结果，可撤销。 */
+    replaceTimeline(nextTimeline) {
+      edit((s) => {
+        s.timeline = normalizeTimeline(nextTimeline);
+        s.status = tr`已导出步骤到动画时间轴`;
+      });
+      return { ok: true, timeline: state.timeline };
     },
 
     /**
@@ -2456,10 +2508,10 @@ function recordHistory(options = {}) {
             }
           }
         }
-        const label = (channel) => channel === 'pose' ? '铰链' : channel === 'position' ? '位置' : '旋转';
+        const label = (channel) => channel === 'pose' ? tr('铰链') : channel === 'position' ? tr('位置') : tr('旋转');
         s.status = overwritten.length > 0
-          ? `已从装配复制姿态；覆盖 @ ${at.toFixed(2)}s 的 ${overwritten.map(label).join(' / ')} 关键帧`
-          : '已从装配复制姿态；未新增关键帧';
+          ? tr`已从装配复制姿态；覆盖 @ ${at.toFixed(2)}s 的 ${overwritten.map(label).join(' / ')} 关键帧`
+          : tr('已从装配复制姿态；未新增关键帧');
       });
       return { ok: true, count: entries.length, overwritten, time: at };
     },
@@ -2486,7 +2538,7 @@ function recordHistory(options = {}) {
       };
       edit((s) => {
         s.snapshots = [...(s.snapshots || []), snapshot];
-        s.status = `已保存${name}（${Object.keys(poses).length} 个零件）`;
+        s.status = tr`已保存${name}（${Object.keys(poses).length} 个零件）`;
       });
       return { ok: true, snapshot };
     },
@@ -2508,7 +2560,7 @@ function recordHistory(options = {}) {
           }
           return next;
         });
-        s.status = `已更新${snap.name}`;
+        s.status = tr`已更新${snap.name}`;
       });
       return { ok: true };
     },
@@ -2523,7 +2575,7 @@ function recordHistory(options = {}) {
       list.splice(target, 0, item);
       edit((s) => {
         s.snapshots = list;
-        s.status = `已调整${item.name}顺序`;
+        s.status = tr`已调整${item.name}顺序`;
       });
       return { ok: true, index: target };
     },
@@ -2532,7 +2584,7 @@ function recordHistory(options = {}) {
       if (state.snapshotDuration === next) return { ok: true, unchanged: true, value: next };
       edit((s) => {
         s.snapshotDuration = next;
-        s.status = `快照切换时长 ${next.toFixed(2)}s`;
+        s.status = tr`快照切换时长 ${next.toFixed(2)}s`;
       });
       return { ok: true, value: next };
     },
@@ -2541,7 +2593,7 @@ function recordHistory(options = {}) {
       if (!snap) return { ok: false, error: 'not-found' };
       edit((s) => {
         s.snapshots = (s.snapshots || []).filter((item) => item.id !== snapshotId);
-        s.status = `已删除${snap.name}`;
+        s.status = tr`已删除${snap.name}`;
       });
       return { ok: true };
     },
@@ -2556,7 +2608,7 @@ function recordHistory(options = {}) {
       list.splice(target, 0, item);
       edit((s) => {
         s.snapshots = list;
-        s.status = `已调整${item.name}顺序`;
+        s.status = tr`已调整${item.name}顺序`;
       });
       return { ok: true, index: target };
     },
@@ -2600,7 +2652,7 @@ function recordHistory(options = {}) {
             s.timeline = normalizeTimeline(timeline);
           }
         }
-        s.status = `已切换到${snap.name}`;
+        s.status = tr`已切换到${snap.name}`;
       });
       return { ok: true };
     },
@@ -2615,7 +2667,7 @@ function recordHistory(options = {}) {
       edit((s) => {
         s.parts[partId] = { ...s.parts[partId], hingeEdgeId: null };
         s.selectedEdgeIds = [];
-        s.status = `已清除零件 ${partId} 的铰链轴`;
+        s.status = tr`已清除零件 ${partId} 的铰链轴`;
       });
       return { ok: true };
     },
@@ -2629,9 +2681,9 @@ function recordHistory(options = {}) {
         if (next) {
           const index = s.partOrder.indexOf(next);
           const name = index >= 0 ? `P${index + 1}` : next;
-          s.status = `已选父零件 ${name}，点击画布或列表中的合法零件直接绑定`;
+          s.status = tr`已选父零件 ${name}，点击画布或列表中的合法零件直接绑定`;
         } else {
-          s.status = MODE_HINTS.bindParent;
+          s.status = modeHint('bindParent');
         }
       });
     },
@@ -2639,7 +2691,7 @@ function recordHistory(options = {}) {
     setDrawPreview(point, snapVertexId = null, snapType = null) {
       const p = point && Number.isFinite(point[0]) && Number.isFinite(point[1]) ? [point[0], point[1]] : null;
       const snap = snapVertexId || null;
-      const type = p && (snapType === 'vertex' || snapType === 'edge') ? snapType : null;
+      const type = p && (snapType === 'vertex' || snapType === 'edge' || snapType === 'grid') ? snapType : null;
       const prev = state.drawPreview;
       if (
         (prev === null && p === null) ||
@@ -2694,8 +2746,8 @@ function recordHistory(options = {}) {
             setSelectionInternal(s, next);
           }
           s.status = next.length > 0
-            ? `已选择 ${next.length} 个零件`
-            : '未选择零件';
+            ? tr`已选择 ${next.length} 个零件`
+            : tr('未选择零件');
           return;
         }
         if (s.selectedPartId === partId && s.selectedPartIds.length === 1) return;
@@ -2727,7 +2779,7 @@ function recordHistory(options = {}) {
         setSelectionInternal(s, next);
         if (preferredId && next.includes(preferredId)) s.selectedPartId = preferredId;
         if (next.length > 1) s.multiSelect = true;
-        s.status = `已选择 ${next.length} 个绑定零件`;
+        s.status = tr`已选择 ${next.length} 个绑定零件`;
       });
       return { ok: true };
     },
@@ -2743,7 +2795,7 @@ function recordHistory(options = {}) {
           current[1] + d[1],
           current[2] + d[2],
         ];
-        s.status = `已整体平移模型 (${d[0].toFixed(2)}, ${d[1].toFixed(2)}, ${d[2].toFixed(2)})`;
+        s.status = tr`已整体平移模型 (${d[0].toFixed(2)}, ${d[1].toFixed(2)}, ${d[2].toFixed(2)})`;
       }, { historyGroup: `world-offset-${Date.now()}-${Math.random()}` });
       return { ok: true, worldOffset: normalizeWorldOffset(state.worldOffset) };
     },
@@ -2776,11 +2828,11 @@ function recordHistory(options = {}) {
           s.selectedPartIds = [];
           s.selectedPartId = null;
           s.selectedEdgeIds = [];
-          s.status = '已切换到单选模式（选择已清空）';
+          s.status = tr('已切换到单选模式（选择已清空）');
         } else {
           s.selectedPartIds = s.selectedPartId && selectablePart(s, s.selectedPartId) ? [s.selectedPartId] : [];
           s.selectedPartIds = selectionList(s);
-          s.status = '已切换到多选模式：点击零件切换选中';
+          s.status = tr('已切换到多选模式：点击零件切换选中');
         }
       }, { history: false });
       return { ok: true, value: enabled };
@@ -2793,7 +2845,7 @@ function recordHistory(options = {}) {
         s.selectedPartIds = [];
         s.selectedPartId = null;
         s.selectedEdgeIds = [];
-        s.status = '已清空选择';
+        s.status = tr('已清空选择');
       });
       return { ok: true };
     },
@@ -2830,8 +2882,8 @@ function recordHistory(options = {}) {
         }
         // 取消孤立时保留当前选择（产品确认）
         s.status = ids.length > 0
-          ? `已孤立 ${ids.length} 个零件：仅显示选中集合`
-          : '已解除孤立：恢复全场景显示';
+          ? tr`已孤立 ${ids.length} 个零件：仅显示选中集合`
+          : tr('已解除孤立：恢复全场景显示');
       });
     },
 
@@ -2841,16 +2893,16 @@ function recordHistory(options = {}) {
 
       const part = state.parts[partId];
       if (!part) {
-        status('请先选中一个零件');
+        status(tr('请先选中一个零件'));
         return { ok: false, error: 'no-part' };
       }
       if (!part.edgeIds.includes(edgeId)) {
-        status('铰链轴必须选自该零件自身的轮廓线段');
+        status(tr('铰链轴必须选自该零件自身的轮廓线段'));
         return { ok: false, error: 'not-own-edge' };
       }
       const seg = state.lineSegs[edgeId];
       if (!seg) {
-        status('线段不存在');
+        status(tr('线段不存在'));
         return { ok: false, error: 'no-seg' };
       }
       // 再次点击已指定的铰链边 → 取消指定
@@ -2858,23 +2910,28 @@ function recordHistory(options = {}) {
         edit((s) => {
           s.parts[partId] = { ...s.parts[partId], hingeEdgeId: null };
           s.selectedEdgeIds = [];
-          s.status = `已取消零件 ${partId} 的铰链轴指定`;
+          s.status = tr`已取消零件 ${partId} 的铰链轴指定`;
         });
         return { ok: true, cleared: true };
       }
       edit((s) => {
         const current = s.parts[partId];
         const keepFree = !!current && !current.parentId;
+        const wasFollow = !!current && current.linkKind === 'follow';
         s.parts[partId] = {
           ...current,
           hingeEdgeId: edgeId,
+          // 跟随 → 装配：按初始（图纸平铺）关系重置，而不是保留跟随时的 3D 相对姿态。
+          linkKind: 'fold',
+          baseMatrix: wasFollow ? matrixIdentity() : current.baseMatrix,
+          foldStep: wasFollow ? 0 : current.foldStep,
           freeMatrix: keepFree ? normalizeFreeMatrix(current.freeMatrix) : null,
         };
         if (!keepFree && s.freeGizmoPartId === partId) s.freeGizmoPartId = null;
         s.selectedEdgeIds = [edgeId];
         // 指定完成即回静息态：选择不再占按钮，工具完成自动回到可点选状态。
         s.mode = 'select';
-        s.status = `已指定铰链轴：${edgeId}（再点「指定铰链」可修改或取消）`;
+        s.status = tr`已指定铰链轴：${edgeId}（再点「指定铰链」可修改或取消）`;
       });
       return { ok: true };
     },
@@ -2885,16 +2942,16 @@ function recordHistory(options = {}) {
 
       const parts = state.parts;
       if (!parts[parentId] || !parts[childId]) {
-        status('绑定失败：零件不存在');
+        status(tr('绑定失败：零件不存在'));
         return { ok: false, error: 'no-part' };
       }
       if (parentId === childId) {
-        status('绑定失败：不能把零件绑定到自身');
+        status(tr('绑定失败：不能把零件绑定到自身'));
         return { ok: false, error: 'self' };
       }
       const check = canBind(parts, parentId, childId);
       if (!check.ok) {
-        status(`绑定失败：${bindErrorText(check.error)}`);
+        status(tr`绑定失败：${bindErrorText(check.error)}`);
         return check;
       }
       edit((s) => {
@@ -2902,13 +2959,13 @@ function recordHistory(options = {}) {
         // 图纸模式绑定：子零件以“相对父零件摊平”作为初始姿态，归零自身折叠刻度
         s.parts = {
           ...nextParts,
-          [childId]: { ...nextParts[childId], foldStep: 0, freeMatrix: null },
+          [childId]: { ...nextParts[childId], linkKind: 'fold', foldStep: 0, freeMatrix: null },
         };
         if (s.freeGizmoPartId === childId) s.freeGizmoPartId = null;
         s.bindParentId = null;
         s.selectedPartIds = [childId];
         s.selectedPartId = childId;
-        s.status = `已绑定：${parentId} 是 ${childId} 的父零件（子零件折叠刻度已归零）`;
+        s.status = tr`已绑定：${parentId} 是 ${childId} 的父零件（子零件折叠刻度已归零）`;
       });
       return { ok: true };
     },
@@ -2917,12 +2974,12 @@ function recordHistory(options = {}) {
 
       const part = state.parts[partId];
       if (!part || !part.parentId) {
-        status('该零件没有父零件');
+        status(tr('该零件没有父零件'));
         return { ok: false, error: 'no-parent' };
       }
       edit((s) => {
         s.parts = detachChild(s.parts, partId);
-        s.status = `已解除 ${partId} 的父子绑定`;
+        s.status = tr`已解除 ${partId} 的父子绑定`;
       });
       return { ok: true };
     },
@@ -2978,12 +3035,12 @@ function recordHistory(options = {}) {
         const removedSegsTotal = removedEdges + pruned.removedSegs;
         const cleanup =
           removedSegsTotal + pruned.removedVerts > 0
-            ? `；已清理 ${pruned.removedVerts} 个游离顶点、${removedSegsTotal} 条失效线段`
+            ? tr`；已清理 ${pruned.removedVerts} 个游离顶点、${removedSegsTotal} 条失效线段`
             : '';
         s.status =
-          `已删除零件 ${partId}` +
+          tr`已删除零件 ${partId}` +
           (removedChildren.length > 0
-            ? `；其 ${removedChildren.length} 个子零件已解除父子关系`
+            ? tr`；其 ${removedChildren.length} 个子零件已解除父子关系`
             : '') +
           cleanup;
       });
@@ -2999,7 +3056,7 @@ function recordHistory(options = {}) {
         if (Math.round(step) !== clamped) {
           const limit = foldStepLimit(state.globalStep);
           const maxAngle = ((limit * 360) / state.globalStep).toFixed(1);
-          status(`旋转刻度已钳位在 ±${limit}（对应 ±${maxAngle}°）`);
+          status(tr`旋转刻度已钳位在 ±${limit}（对应 ±${maxAngle}°）`);
         }
         return;
       }
@@ -3009,12 +3066,12 @@ function recordHistory(options = {}) {
         const angle = (foldAngle(clamped, s.globalStep) * 180) / Math.PI;
         const current = s.parts[partId];
         const nowAvoided = isAvoidanceActive(s.parts, current, s.globalThickness, s.globalStep);
-        const base = `折叠刻度 ${clamped}（${angle.toFixed(1)}°）`;
+        const base = tr`折叠刻度 ${clamped}（${angle.toFixed(1)}°）`;
         if (nowAvoided) {
           const offset = avoidanceAxisOffset(current, s.globalThickness, s.globalStep);
-          s.status = `${base}：厚度避让，向外偏移 ${offset.toFixed(2)}（±180° 时基准面间距 ${(2 * s.globalThickness).toFixed(2)}）`;
+          s.status = tr`${base}：厚度避让，向外偏移 ${offset.toFixed(2)}（±180° 时基准面间距 ${(2 * s.globalThickness).toFixed(2)}）`;
         } else if (wasAvoided) {
-          s.status = `${base}：已恢复原 base 铰链轴`;
+          s.status = tr`${base}：已恢复原 base 铰链轴`;
         } else {
           s.status = base;
         }
@@ -3038,7 +3095,7 @@ function recordHistory(options = {}) {
       if ((part.opacity ?? 1) === next) return { ok: true, unchanged: true, value: next };
       edit((s) => {
         s.parts[partId] = { ...s.parts[partId], opacity: next };
-        s.status = `零件 ${partId} 透明度已设为 ${Math.round(next * 100)}%`;
+        s.status = tr`零件 ${partId} 透明度已设为 ${Math.round(next * 100)}%`;
       });
       return { ok: true, value: next };
     },
@@ -3051,7 +3108,7 @@ function recordHistory(options = {}) {
       const next = normalizePartOpacity(value);
       edit((s) => {
         for (const id of ids) s.parts[id] = { ...s.parts[id], opacity: next };
-        s.status = `已设置 ${ids.length} 个零件透明度 ${Math.round(next * 100)}%`;
+        s.status = tr`已设置 ${ids.length} 个零件透明度 ${Math.round(next * 100)}%`;
       });
       return { ok: true, value: next, count: ids.length };
     },
@@ -3065,7 +3122,7 @@ function recordHistory(options = {}) {
       edit((s) => {
         for (const id of ids) setFoldStepInternal(s, id, step);
         const clamped = clampFoldStep(step, s.globalStep);
-        s.status = `已将 ${ids.length} 个零件折叠到刻度 ${clamped}（${((foldAngle(clamped, s.globalStep) * 180) / Math.PI).toFixed(1)}°）`;
+        s.status = tr`已将 ${ids.length} 个零件折叠到刻度 ${clamped}（${((foldAngle(clamped, s.globalStep) * 180) / Math.PI).toFixed(1)}°）`;
       });
       return { ok: true, step };
     },
@@ -3081,7 +3138,7 @@ function recordHistory(options = {}) {
           const part = s.parts[id];
           if (part) setFoldStepInternal(s, id, (Number(part.foldStep) || 0) + d);
         }
-        s.status = `已将 ${ids.length} 个零件折叠刻度 ${d > 0 ? '+' : ''}${d}`;
+        s.status = tr`已将 ${ids.length} 个零件折叠刻度 ${d > 0 ? '+' : ''}${d}`;
       });
       return { ok: true, delta: d };
     },
@@ -3109,7 +3166,7 @@ function recordHistory(options = {}) {
         (p) => p && p.id !== partId && Array.isArray(p.edgeIds) && p.edgeIds.includes(edgeId),
       );
       if (shared) {
-        status('该边被多个零件共享，暂不支持插点');
+        status(tr('该边被多个零件共享，暂不支持插点'));
         return { ok: false, error: 'shared-edge' };
       }
       const va = state.vertices && state.vertices[seg.a];
@@ -3142,7 +3199,7 @@ function recordHistory(options = {}) {
         }
       }
       if (ringIndex < 0) {
-        status('找不到该边所属的环');
+        status(tr('找不到该边所属的环'));
         return { ok: false, error: 'ring-not-found' };
       }
       if (near(point, va.pos) || near(point, vb.pos)) return { ok: false, error: 'too-close' };
@@ -3165,7 +3222,7 @@ function recordHistory(options = {}) {
         if (nextPart.hingeEdgeId === edgeId) nextPart.hingeEdgeId = null;
         delete s.lineSegs[edgeId];
         s.selectedEdgeIds = (s.selectedEdgeIds || []).filter((id) => id !== edgeId);
-        s.status = reversed ? '已在零件边上插入点' : '已在零件边上插入点';
+        s.status = reversed ? tr('已在零件边上插入点') : tr('已在零件边上插入点');
         result = { ok: true, vertexId, edgeIds: [segA, segB] };
       }, { historyGroup: nextHistoryGroup('part-insert-vertex') });
       return result || { ok: false, error: 'insert-failed' };
@@ -3185,7 +3242,7 @@ function recordHistory(options = {}) {
         });
       });
       if (sharedVertex) {
-        status('该顶点被多个零件共享，暂不支持删除');
+        status(tr('该顶点被多个零件共享，暂不支持删除'));
         return { ok: false, error: 'shared-vertex' };
       }
       let ringIndex = -1;
@@ -3204,7 +3261,7 @@ function recordHistory(options = {}) {
       if (ringIndex < 0) return { ok: false, error: 'vertex-not-in-ring' };
       const ring = part.rings[ringIndex];
       if (ring.length <= 3) {
-        status('零件至少需要 3 个顶点');
+        status(tr('零件至少需要 3 个顶点'));
         return { ok: false, error: 'too-few-points' };
       }
       const prev = ring[(pointIndex - 1 + ring.length) % ring.length];
@@ -3222,13 +3279,13 @@ function recordHistory(options = {}) {
         (p) => p && p.id !== partId && Array.isArray(p.edgeIds) && p.edgeIds.includes(id),
       ));
       if (sharedEdge) {
-        status('相邻边被其它零件共享，暂不支持删除');
+        status(tr('相邻边被其它零件共享，暂不支持删除'));
         return { ok: false, error: 'shared-edge' };
       }
       const candidateRings = part.rings.map((item, ri) =>
         (ri === ringIndex ? item.filter((_, i) => i !== pointIndex) : item));
       if (!partRingsValid(candidateRings)) {
-        const text = '删除后多边形会自交/无效，已取消';
+        const text = tr('删除后多边形会自交/无效，已取消');
         status(text);
         update((s) => { s.toast = text; });
         return { ok: false, error: 'self-intersect' };
@@ -3255,7 +3312,7 @@ function recordHistory(options = {}) {
         delete s.lineSegs[edge1];
         delete s.lineSegs[edge2];
         pruneOrphanGeometry(s);
-        s.status = '已删除零件顶点';
+        s.status = tr('已删除零件顶点');
         result = { ok: true, edgeId: merged };
       }, { historyGroup: nextHistoryGroup('part-delete-vertex') });
       return result || { ok: false, error: 'delete-failed' };
@@ -3277,7 +3334,7 @@ function recordHistory(options = {}) {
       if (!part) return { ok: true };
       if (partRingsValid(part.rings)) return { ok: true };
       const undone = actions.undo();
-      const text = '多边形出现自交/无效重叠，已恢复上一步';
+      const text = tr('多边形出现自交/无效重叠，已恢复上一步');
       update((s) => {
         s.toast = text;
         s.status = text;
@@ -3336,7 +3393,7 @@ function recordHistory(options = {}) {
         s.draftOpenChains = [];
         s.drawResume = null;
         s.drawPreview = null;
-        s.status = `已打散 ${exploded} 个零件并替换当前草图；新零件是全新的，绑定需重做（可撤销）`;
+        s.status = tr`已打散 ${exploded} 个零件并替换当前草图；新零件是全新的，绑定需重做（可撤销）`;
       }, { historyGroup: nextHistoryGroup('explode-parts') });
       return { ok: true, exploded };
     },
@@ -3353,12 +3410,12 @@ function recordHistory(options = {}) {
       const ids = selectionIds();
       if (ids.length === 0) return { ok: false, error: 'no-selection' };
       if (!state.parts[parentId] || !isPartVisibleInTree(state.parts, parentId)) {
-        status('绑定失败：目标零件不可用');
+        status(tr('绑定失败：目标零件不可用'));
         return { ok: false, error: 'bad-parent' };
       }
       const candidate = (state.bindCandidateIds || []).includes(parentId);
       if (!candidate) {
-        status('绑定失败：该零件不可作为父零件（已选零件及其后代、隐藏零件均不可选）');
+        status(tr('绑定失败：该零件不可作为父零件（已选零件及其后代、隐藏零件均不可选）'));
         return { ok: false, error: 'bad-candidate' };
       }
       // 允许重新指定父件：先解除选中子件的旧父件，再统一挂到新父件。
@@ -3377,7 +3434,7 @@ function recordHistory(options = {}) {
         for (const childId of ids) nextParts = attachChild(nextParts, parentId, childId);
         s.parts = {
           ...nextParts,
-          ...Object.fromEntries(ids.map((childId) => [childId, { ...nextParts[childId], foldStep: 0, freeMatrix: null }])),
+          ...Object.fromEntries(ids.map((childId) => [childId, { ...nextParts[childId], linkKind: 'fold', foldStep: 0, freeMatrix: null }])),
         };
         if (ids.includes(s.freeGizmoPartId)) s.freeGizmoPartId = null;
         s.selectedPartIds = [];
@@ -3386,7 +3443,7 @@ function recordHistory(options = {}) {
         s.bindParentId = null;
         s.bindCandidateIds = [];
         s.mode = 'select';
-        s.status = `已将 ${ids.length} 个子零件绑定到父零件 ${parentId}（子零件折叠刻度已归零）`;
+        s.status = tr`已将 ${ids.length} 个子零件绑定到父零件 ${parentId}（子零件折叠刻度已归零）`;
       });
       return { ok: true, count: ids.length };
     },
@@ -3397,24 +3454,476 @@ function recordHistory(options = {}) {
 
       const ids = selectionIds().filter((id) => state.parts[id] && state.parts[id].parentId);
       if (ids.length === 0) {
-        status('选中的零件没有可解绑的父件');
+        status(tr('选中的零件没有可解绑的父件'));
         return { ok: false, error: 'no-parent' };
       }
       edit((s) => {
         for (const id of ids) s.parts = detachChild(s.parts, id);
-        s.status = `已解除 ${ids.length} 个零件的父子绑定`;
+        s.status = tr`已解除 ${ids.length} 个零件的父子绑定`;
       });
       return { ok: true, count: ids.length };
+    },
+
+    // —— 智能装配（父件优先；2D 推定铰链，3D 点选复用同一套 2D 数据） ——
+    /**
+     * 装配模式点击：
+     * - 没有选中件：第一次点击选父件 P；
+     * - 已有父件 P：点击的每个其它零件都作为子件绑定到 P（推定铰链），P 保持选中；
+     * - 点击空白：结束装配，保留 P 选中；
+     * - 已属于 P 的子件：跳过；已有其它父件：弹确认框后改绑。
+     */
+    assembleClick(partId) {
+      if (state.workspace === 'animation') return { ok: false, error: 'animation-locked' };
+      if (state.mode !== 'assemble') return { ok: false, error: 'not-assemble' };
+      const selectedIds = Array.isArray(state.selectedPartIds) ? state.selectedPartIds : [];
+      if (selectedIds.length > 1) {
+        edit((s) => {
+          s.mode = 'select';
+          s.status = tr('装配不可用于多选；请只选一个父零件，或使用「绑定父零件」');
+        }, { history: false });
+        return { ok: false, error: 'multi-selection' };
+      }
+      const parentId = state.selectedPartId;
+      if (!parentId) {
+        if (!partId) {
+          edit((s) => {
+            s.mode = 'select';
+            s.status = tr('装配：请先点选一个父零件');
+          }, { history: false });
+          return { ok: false, error: 'no-parent' };
+        }
+        if (!selectablePart(state, partId)) {
+          status(tr('该零件不可选（隐藏或不存在）'));
+          return { ok: false, error: 'bad-part' };
+        }
+        edit((s) => {
+          s.selectedPartIds = [partId];
+          s.selectedPartId = partId;
+          s.selectedEdgeIds = [];
+          s.mode = 'assemble';
+          s.status = tr`已选父零件 ${partId}：继续点要加入的子零件（空白结束）`;
+        }, { history: false });
+        return { ok: true, pickedParent: partId };
+      }
+      if (!partId) {
+        edit((s) => {
+          s.mode = 'select';
+          s.assembleRebindPrompt = null;
+          s.status = tr`装配结束：父零件 ${parentId} 保持选中`;
+        }, { history: false });
+        return { ok: true, ended: true };
+      }
+      if (partId === parentId) {
+        status(tr`装配：父零件 ${parentId} 已选中，请点击要加入的子零件（空白结束）`);
+        return { ok: false, error: 'self' };
+      }
+      const child = state.parts[partId];
+      if (!child || !selectablePart(state, partId)) {
+        status(tr('装配：该零件不可选（隐藏或不存在）'));
+        return { ok: false, error: 'bad-part' };
+      }
+      if (child.parentId === parentId) {
+        status(tr`装配：${partId} 已经是 ${parentId} 的子零件，已跳过`);
+        return { ok: true, skipped: true };
+      }
+      if (child.parentId && child.parentId !== parentId) {
+        edit((s) => {
+          s.assembleRebindPrompt = { childId: partId, parentId, oldParentId: child.parentId };
+          s.status = tr`装配：${partId} 已有父零件 ${child.parentId}，请选择是否改绑到 ${parentId}`;
+        }, { history: false });
+        return { ok: true, prompt: 'rebind' };
+      }
+      return actions.assembleTo(partId, parentId);
+    },
+
+    /** 推定铰链并绑定：childId 作为子件挂到 parentId，一次编辑、一步撤销。 */
+    assembleTo(childId, parentId) {
+      if (state.workspace === 'animation') return { ok: false, error: 'animation-locked' };
+      const child = state.parts[childId];
+      const parent = state.parts[parentId];
+      if (!child || !parent) {
+        status(tr('装配失败：零件不存在'));
+        return { ok: false, error: 'no-part' };
+      }
+      if (!isPartVisibleInTree(state.parts, childId) || !isPartVisibleInTree(state.parts, parentId)) {
+        status(tr('装配失败：零件不可见'));
+        return { ok: false, error: 'hidden' };
+      }
+      // 允许重新装配：先临时解除旧父件，再做最终的环/自身校验。
+      let prospective = state.parts;
+      if (child.parentId) prospective = detachChild(prospective, childId);
+      const check = canBind(prospective, parentId, childId);
+      if (!check.ok) {
+        status(tr`装配失败：${bindErrorText(check.error)}（父零件 ${parentId} 保持选中，可继续点其它零件）`);
+        return check;
+      }
+      const inference = inferAssemblyHinge(child, parent, state.vertices, state.lineSegs);
+      if (!inference.ok) {
+        const message = inference.reason === 'not-adjacent'
+          ? tr`装配失败：${childId} 与 ${parentId} 没有相邻边（父零件保持选中，可继续点下一个）`
+          : inference.reason === 'child-no-edges'
+            ? tr`装配失败：${childId} 没有可用的轮廓边（父零件保持选中）`
+            : tr`装配失败：${parentId} 没有可用的轮廓边（父零件保持选中）`;
+        status(message);
+        return { ok: false, error: inference.reason || 'no-hinge' };
+      }
+      const movedFrom = child.parentId || null;
+      edit((s) => {
+        let nextParts = s.parts;
+        if (nextParts[childId] && nextParts[childId].parentId) {
+          nextParts = detachChild(nextParts, childId);
+        }
+        nextParts = attachChild(nextParts, parentId, childId);
+        s.parts = {
+          ...nextParts,
+          [childId]: {
+            ...nextParts[childId],
+            hingeEdgeId: inference.edgeId,
+            // 跟随 → 装配：按初始（图纸平铺）关系重置。
+            linkKind: 'fold',
+            baseMatrix: matrixIdentity(),
+            foldStep: 0,
+            freeMatrix: null,
+          },
+        };
+        if (s.freeGizmoPartId === childId) s.freeGizmoPartId = null;
+        // 父件始终保持选中；不退出装配，方便连续绑定并实时观察骨架。
+        s.selectedPartIds = [parentId];
+        s.selectedPartId = parentId;
+        s.selectedEdgeIds = [];
+        s.assembleRebindPrompt = null;
+        s.mode = 'assemble';
+        const how = inference.mode === 'shared' ? tr('共边') : tr('最近边');
+        s.status = tr`已绑定 ${childId} → 父零件 ${parentId}（${how}推定铰链 ${inference.edgeId}）${
+          movedFrom && movedFrom !== parentId ? tr`；已从旧父件 ${movedFrom} 移走` : ''
+        }；继续点子零件或点空白结束`;
+      }, { historyGroup: nextHistoryGroup('assemble') });
+      return { ok: true, hingeEdgeId: inference.edgeId, mode: inference.mode };
+    },
+
+    /** 点击已有其它父件的零件：确认改绑 / 取消。 */
+    resolveAssembleRebind(choice) {
+      const prompt = state.assembleRebindPrompt;
+      if (!prompt) return { ok: false, error: 'no-prompt' };
+      if (choice === 'confirm') {
+        const { childId, parentId } = prompt;
+        edit((s) => {
+          s.assembleRebindPrompt = null;
+        }, { history: false });
+        return actions.assembleTo(childId, parentId);
+      }
+      edit((s) => {
+        s.assembleRebindPrompt = null;
+        s.mode = 'assemble';
+        s.status = tr`已取消改绑；父零件保持选中，继续点其它子零件`;
+      }, { history: false });
+      return { ok: true, cancelled: true };
+    },
+
+    // —— 跟随（仅 3D：无铰链的刚性变换关系） ——
+    /** 选中若干跟随件后进入「跟随」模式，再点目标零件。 */
+    startFollowTool() {
+      if (state.view !== '2d') {
+        status(tr('跟随绑定需要在图纸 2D 阶段完成'));
+        return { ok: false, error: 'need-2d' };
+      }
+      const ids = selectionIds().filter((id) => state.parts[id] && isPartVisibleInTree(state.parts, id));
+      if (ids.length === 0) {
+        status(tr('请先选择要跟随的零件'));
+        return { ok: false, error: 'no-selection' };
+      }
+      edit((s) => {
+        s.followFollowerIds = ids;
+        s.mode = 'followTarget';
+        s.status = tr`跟随：点击目标零件（${ids.length} 个跟随件保持当前相对位置）`;
+      }, { history: false });
+      return { ok: true, followerIds: ids };
+    },
+
+    cancelFollowTool() {
+      if (state.mode !== 'followTarget') return { ok: true, unchanged: true };
+      update((s) => {
+        s.mode = 'select';
+        s.followFollowerIds = [];
+        s.status = tr('已退出跟随');
+      });
+      return { ok: true };
+    },
+
+    /**
+     * 建立跟随：选中件（可多个）挂到目标零件，保存当前世界相对矩阵；
+     * 不写铰链、不参与折叠。后续指定铰链时按图纸初始关系重置为装配。
+     */
+    followSelectionTo(targetId) {
+      if (state.view !== '2d') {
+        status(tr('跟随绑定需要在图纸 2D 阶段完成'));
+        return { ok: false, error: 'need-2d' };
+      }
+      const ids = (state.followFollowerIds && state.followFollowerIds.length
+        ? state.followFollowerIds
+        : selectionIds()).filter((id) => state.parts[id]);
+      if (ids.length === 0) {
+        status(tr('请先选择要跟随的零件'));
+        return { ok: false, error: 'no-selection' };
+      }
+      if (!targetId) {
+        actions.cancelFollowTool();
+        return { ok: true, cancelled: true };
+      }
+      const target = state.parts[targetId];
+      if (!target || !isPartVisibleInTree(state.parts, targetId)) {
+        status(tr('跟随失败：目标零件不可用'));
+        return { ok: false, error: 'bad-target' };
+      }
+      if (ids.includes(targetId)) {
+        status(tr('跟随失败：目标不能是跟随件自己'));
+        return { ok: false, error: 'self' };
+      }
+      for (const id of ids) {
+        const part = state.parts[id];
+        if (!part) continue;
+        if (!isPartVisibleInTree(state.parts, id)) {
+          status(tr('跟随失败：有跟随件不可见'));
+          return { ok: false, error: 'hidden' };
+        }
+        if (part.parentId && part.linkKind !== 'follow') {
+          status(tr`跟随失败：${id} 已是装配子件，请先解绑父件`);
+          return { ok: false, error: 'has-fold-parent' };
+        }
+      }
+
+      let prospective = state.parts;
+      for (const id of ids) {
+        if (prospective[id] && prospective[id].parentId) prospective = detachChild(prospective, id);
+      }
+      for (const id of ids) {
+        const check = canBind(prospective, targetId, id);
+        if (!check.ok) {
+          status(tr`跟随失败：${bindErrorText(check.error)}`);
+          return check;
+        }
+        prospective = attachChild(prospective, targetId, id);
+      }
+      // 校验通过后正式写回。
+      edit((s) => {
+        let nextParts = s.parts;
+        for (const id of ids) {
+          if (nextParts[id] && nextParts[id].parentId) nextParts = detachChild(nextParts, id);
+        }
+        for (const id of ids) {
+          nextParts = attachChild(nextParts, targetId, id);
+          nextParts[id] = {
+            ...nextParts[id],
+            linkKind: 'follow',
+            // 图纸阶段建立跟随：平面相对位置由零件坐标本身表达，矩阵保持单位阵。
+            baseMatrix: matrixIdentity(),
+            hingeEdgeId: null,
+            foldStep: 0,
+            freeMatrix: null,
+          };
+        }
+        s.parts = nextParts;
+        for (const id of ids) {
+          if (s.freeGizmoPartId === id) s.freeGizmoPartId = null;
+        }
+        s.followFollowerIds = [];
+        s.mode = 'select';
+        s.selectedPartIds = [targetId];
+        s.selectedPartId = targetId;
+        s.selectedEdgeIds = [];
+        s.status = tr`已跟随：${ids.length} 个零件 → ${targetId}（图纸相对位置）`;
+      }, { historyGroup: nextHistoryGroup('follow') });
+      return { ok: true, count: ids.length, targetId };
+    },
+
+    cancelAssemble() {
+      if (state.mode !== 'assemble') return { ok: true, unchanged: true };
+      edit((s) => {
+        s.assembleRebindPrompt = null;
+        s.mode = 'select';
+        s.status = tr('已退出装配（父零件仍选中）');
+      }, { history: false });
+      return { ok: true };
+    },
+
+    /** Esc：只弹出当前最上面一层临时状态；没有子状态时才退出工具。 */
+    escapeActiveTool() {
+      const st = state;
+      if (st.referenceEdit) {
+        update((s) => {
+          s.referenceEdit = false;
+          s.status = tr('已退出参考图编辑');
+        });
+        return { handled: true, level: 'reference-edit' };
+      }
+      const mode = st.mode;
+      if (mode === 'measure') {
+        if ((st.measurePoints || []).length > 0) {
+          update((s) => {
+            s.measurePoints = [];
+            s.measurePointSnaps = [];
+            s.measureHover = null;
+            s.measureHoverSnap = null;
+            s.measureHoverEdgeId = null;
+            s.snapVertexId = null;
+            s.status = tr('已清除测量点（仍在测量模式）');
+          });
+          return { handled: true, level: 'measure-points' };
+        }
+        actions.cancelMeasure();
+        return { handled: true, level: 'tool' };
+      }
+      if (mode === 'calibrate') {
+        if ((st.calibrationPoints || []).length > 0) {
+          update((s) => {
+            s.calibrationPoints = [];
+            s.calibrationHover = null;
+            s.snapVertexId = null;
+            s.status = tr('已清除校准点（仍在校准模式）');
+          });
+          return { handled: true, level: 'calibration-points' };
+        }
+        actions.cancelCalibration();
+        return { handled: true, level: 'tool' };
+      }
+      if (mode === 'edit') {
+        const hasEditSelection = !!st.editSelection || (st.editSelectionList || []).length > 0 ||
+          !!st.editHover || !!st.editInsertPreview || !!st.editEdgeSelection;
+        if (hasEditSelection) {
+          update((s) => {
+            s.editSelection = null;
+            s.editSelectionList = [];
+            s.editHover = null;
+            s.editInsertPreview = null;
+            s.editEdgeHover = null;
+            s.editEdgeSelection = null;
+            s.status = tr('已清除零件编辑选中（仍在编辑模式）');
+          });
+          return { handled: true, level: 'edit-selection' };
+        }
+        update((s) => {
+          s.mode = 'select';
+          s.status = tr('已退出零件编辑');
+        });
+        return { handled: true, level: 'tool' };
+      }
+      if (mode === 'followTarget') {
+        actions.cancelFollowTool();
+        return { handled: true, level: 'tool' };
+      }
+      if (mode === 'assemble') {
+        if (st.assembleRebindPrompt) {
+          update((s) => {
+            s.assembleRebindPrompt = null;
+            s.status = tr('已取消改绑，继续点其它子零件');
+          });
+          return { handled: true, level: 'rebind-prompt' };
+        }
+        actions.cancelAssemble();
+        return { handled: true, level: 'tool' };
+      }
+      if (mode === 'bindParent') {
+        actions.cancelBind();
+        return { handled: true, level: 'tool' };
+      }
+      if (mode === 'assignHinge' || mode === 'erase' || mode === 'fold') {
+        update((s) => {
+          s.mode = 'select';
+          if (mode === 'assignHinge') s.selectedEdgeIds = [];
+          s.status = mode === 'assignHinge' ? tr('已退出指定铰链') : mode === 'erase' ? tr('已退出擦除工具') : tr('已回到选择');
+        });
+        return { handled: true, level: 'tool' };
+      }
+      if (mode === 'draw' || mode === 'selectPoints') {
+        if ((st.drawPoints || []).length > 0) {
+          actions.endDrawChain();
+          return { handled: true, level: 'draw-chain' };
+        }
+        const hasGuide =
+          (st.selectedGuideVertexIds || []).length > 0 ||
+          (st.selectedGuideEdgeIds || []).length > 0 ||
+          (st.excludedGuideEdgeIds || []).length > 0 ||
+          !!st.guideSelectionStatus;
+        if (hasGuide) {
+          update((s) => {
+            s.selectedGuideVertexIds = [];
+            s.selectedGuideEdgeIds = [];
+            s.excludedGuideEdgeIds = [];
+            s.guideSelectionStatus = null;
+            s.status = tr('已清除参考选择（仍在绘图模式）');
+          });
+          return { handled: true, level: 'guide-selection' };
+        }
+        if (st.drawPreview || st.snapVertexId || st.drawSnapType) {
+          update((s) => {
+            s.drawPreview = null;
+            s.drawSnapType = null;
+            s.snapVertexId = null;
+            s.status = tr('已清除橡皮筋（仍在绘图模式）');
+          });
+          return { handled: true, level: 'draw-preview' };
+        }
+        update((s) => {
+          s.mode = 'select';
+          s.status = tr('已退出绘图工具');
+        });
+        return { handled: true, level: 'tool' };
+      }
+      return { handled: false };
+    },
+
+    /** 「选择」箭头 / V：一次性退出所有工具与子状态，保留零件选中。 */
+    exitToolToSelect() {
+      if (state.drawPoints && state.drawPoints.length > 0) {
+        actions.endDrawChain();
+      }
+      update((s) => {
+        s.mode = 'select';
+        s.referenceEdit = false;
+        s.drawPoints = [];
+        s.drawResume = null;
+        s.drawPreview = null;
+        s.drawSnapType = null;
+        s.snapVertexId = null;
+        s.editSelection = null;
+        s.editSelectionList = [];
+        s.editHover = null;
+        s.editInsertPreview = null;
+        s.editEdgeHover = null;
+        s.editEdgeSelection = null;
+        s.editScopePartId = null;
+        s.hoverVertexId = null;
+        s.hoverEdgeId = null;
+        s.hoverPartId = null;
+        s.selectedEdgeIds = [];
+        s.bindParentId = null;
+        s.bindCandidateIds = [];
+        s.followFollowerIds = [];
+        s.assembleRebindPrompt = null;
+        s.calibrationPoints = [];
+        s.calibrationHover = null;
+        s.measurePoints = [];
+        s.measurePointSnaps = [];
+        s.measureHover = null;
+        s.measureHoverSnap = null;
+        s.measureHoverEdgeId = null;
+        s.selectedGuideVertexIds = [];
+        s.selectedGuideEdgeIds = [];
+        s.excludedGuideEdgeIds = [];
+        s.guideSelectionStatus = null;
+        s.status = tr('已切换到选择工具');
+      });
+      return { ok: true };
     },
 
     /** 取消绑定父件选择，回到选择工具。 */
     cancelBind() {
       if (state.mode !== 'bindParent') return { ok: true, unchanged: true };
-      edit((s) => {
+      update((s) => {
         s.bindParentId = null;
         s.bindCandidateIds = [];
         s.mode = 'select';
-        s.status = '已取消绑定父件';
+        s.status = tr('已取消绑定父件');
       });
       return { ok: true };
     },
@@ -3425,7 +3934,7 @@ function recordHistory(options = {}) {
       if (state.showGuides === next) return { ok: true, unchanged: true };
       edit((s) => {
         s.showGuides = next;
-        s.status = next ? '已显示参考图' : '已隐藏参考图';
+        s.status = next ? tr('已显示参考图') : tr('已隐藏参考图');
       });
       return { ok: true, value: next };
     },
@@ -3434,7 +3943,7 @@ function recordHistory(options = {}) {
       if (state.referenceOpacity === next) return { ok: true, unchanged: true, value: next };
       edit((s) => {
         s.referenceOpacity = next;
-        s.status = `参考图透明度 ${Math.round(next * 100)}%`;
+        s.status = tr`参考图透明度 ${Math.round(next * 100)}%`;
       });
       return { ok: true, value: next };
     },
@@ -3443,7 +3952,7 @@ function recordHistory(options = {}) {
       if (state.referenceTraceEnabled === next) return { ok: true, unchanged: true };
       edit((s) => {
         s.referenceTraceEnabled = next;
-        s.status = next ? '描图模式：已覆盖全部零件面透明度' : '描图模式：已恢复各零件透明度';
+        s.status = next ? tr('描图模式：已覆盖全部零件面透明度') : tr('描图模式：已恢复各零件透明度');
       });
       return { ok: true, value: next };
     },
@@ -3452,7 +3961,7 @@ function recordHistory(options = {}) {
       if (state.referenceTraceOpacity === next) return { ok: true, unchanged: true, value: next };
       edit((s) => {
         s.referenceTraceOpacity = next;
-        s.status = `描图零件透明度 ${Math.round(next * 100)}%`;
+        s.status = tr`描图零件透明度 ${Math.round(next * 100)}%`;
       });
       return { ok: true, value: next };
     },
@@ -3464,7 +3973,7 @@ function recordHistory(options = {}) {
       edit((s) => {
         applyReferenceBaseToState(s, [next / old, 0, 0, next / old, 0, 0]);
         s.referenceScale = next;
-        s.status = `参考图缩放 ${Math.round(next * 100)}%`;
+        s.status = tr`参考图缩放 ${Math.round(next * 100)}%`;
       });
       return { ok: true, value: next };
     },
@@ -3479,7 +3988,7 @@ function recordHistory(options = {}) {
       edit((s) => {
         applyReferenceBaseToState(s, [c, sn, -sn, c, 0, 0]);
         s.referenceRotation = next;
-        s.status = `参考图旋转 ${next.toFixed(1)}°`;
+        s.status = tr`参考图旋转 ${next.toFixed(1)}°`;
       });
       return { ok: true, value: next };
     },
@@ -3488,20 +3997,20 @@ function recordHistory(options = {}) {
     setFreeGizmo(partId, count = 1) {
       if (!partId) {
         if (state.freeGizmoPartId === null) return { ok: true, unchanged: true };
-        update((s) => { s.freeGizmoPartId = null; s.status = '已关闭自由移动'; });
+        update((s) => { s.freeGizmoPartId = null; s.status = tr('已关闭自由移动'); });
         return { ok: true };
       }
       const part = state.parts[partId];
       if (!part || !isRootPart(part)) {
-        status('自由移动仅适用于没有父零件、没有指定铰链的零件');
+        status(tr('自由移动仅适用于没有父零件、没有指定铰链的零件'));
         return { ok: false, error: 'not-free' };
       }
       edit((s) => {
         s.freeGizmoPartId = partId;
         s.status =
           Number(count) > 1
-            ? `已显示 ${Number(count)} 个装配组的自由移动手柄（3D）`
-            : `已显示零件 ${partId} 的自由移动手柄（3D）`;
+            ? tr`已显示 ${Number(count)} 个装配组的自由移动手柄（3D）`
+            : tr`已显示零件 ${partId} 的自由移动手柄（3D）`;
       }, { history: false });
       return { ok: true };
     },
@@ -3520,8 +4029,8 @@ function recordHistory(options = {}) {
       return { ok: true };
     },
 
-    /** 批量更新多个根零件的自由矩阵；一次 edit、一次历史，供多选整体变换/对齐使用。 */
-    setPartsFreeMatrices(entries) {
+    /** 批量更新多个根零件的自由矩阵；options.history=false 时只更新预览/实时切换，不记撤销。 */
+    setPartsFreeMatrices(entries, options = {}) {
       if (!Array.isArray(entries) || entries.length === 0) return { ok: true, unchanged: true };
       const changes = [];
       for (const entry of entries) {
@@ -3534,11 +4043,19 @@ function recordHistory(options = {}) {
         if (!same) changes.push([partId, next]);
       }
       if (changes.length === 0) return { ok: true, unchanged: true };
-      edit((s) => {
-        for (const [partId, next] of changes) {
-          s.parts[partId] = { ...s.parts[partId], freeMatrix: next };
-        }
-      });
+      if (options && options.history === false) {
+        update((s) => {
+          for (const [partId, next] of changes) {
+            s.parts[partId] = { ...s.parts[partId], freeMatrix: next };
+          }
+        });
+      } else {
+        edit((s) => {
+          for (const [partId, next] of changes) {
+            s.parts[partId] = { ...s.parts[partId], freeMatrix: next };
+          }
+        });
+      }
       return { ok: true };
     },
 
@@ -3577,7 +4094,7 @@ function recordHistory(options = {}) {
       const next = [1,0,0,0, 0,1,0,0, 0,0,1,0, dx,dy,dz,1];
       edit((s) => {
         s.parts[partId] = { ...s.parts[partId], freeMatrix: next };
-        s.status = `已复位零件 ${partId} 的自由旋转（保留当前位置）`;
+        s.status = tr`已复位零件 ${partId} 的自由旋转（保留当前位置）`;
       });
       return { ok: true, value: next };
     },
@@ -3616,7 +4133,7 @@ function recordHistory(options = {}) {
       next[14] += dz;
       edit((s) => {
         s.parts[partId] = { ...s.parts[partId], freeMatrix: next };
-        s.status = `已复位零件 ${partId} 的 Z 高度`;
+        s.status = tr`已复位零件 ${partId} 的 Z 高度`;
       });
       return { ok: true, value: next };
     },
@@ -3628,7 +4145,7 @@ function recordHistory(options = {}) {
       const value = Math.min(10, Math.max(0.1, Number(t) || 0.1));
       edit((s) => {
         s.globalThickness = value;
-        s.status = value > 0 ? `全局厚度 ${value.toFixed(2)}（沿法线正方向单向挤出）` : '零厚度面片模式';
+        s.status = value > 0 ? tr`全局厚度 ${value.toFixed(2)}（沿法线正方向单向挤出）` : tr('零厚度面片模式');
       });
     },
     setGlobalStep(step) {
@@ -3645,7 +4162,7 @@ function recordHistory(options = {}) {
           s.parts[id] = { ...s.parts[id], foldStep: clampFoldStep(nextFold, value) };
         }
         s.globalStep = value;
-        s.status = `步进分度 ${value}：每步 ${(360 / value).toFixed(2)}°，范围 ±${foldStepLimit(value)} 步（±180°）；折叠角保持不变`;
+        s.status = tr`步进分度 ${value}：每步 ${(360 / value).toFixed(2)}°，范围 ±${foldStepLimit(value)} 步（±180°）；折叠角保持不变`;
       });
       return { ok: true, value };
     },
@@ -3680,7 +4197,7 @@ function recordHistory(options = {}) {
           pins: [],
         };
         s.texture = { mirrorAxisX: texture.mirrorAxisX ?? null, faces };
-        s.status = `已导入 ${key.toUpperCase()} 面贴图`;
+        s.status = tr`已导入 ${key.toUpperCase()} 面贴图`;
       });
       return { ok: true };
     },
@@ -3717,7 +4234,7 @@ function recordHistory(options = {}) {
         const faces = s.texture && s.texture.faces ? s.texture.faces : {};
         faces[key] = { ...faces[key], pins: normalized.length === 2 ? normalized : [] };
         s.texture = { ...s.texture, faces };
-        s.status = normalized.length === 2 ? '贴图对齐钉已更新' : '已清除贴图对齐钉';
+        s.status = normalized.length === 2 ? tr('贴图对齐钉已更新') : tr('已清除贴图对齐钉');
       });
       return { ok: true };
     },
@@ -3740,7 +4257,7 @@ function recordHistory(options = {}) {
           transform: { cx: 0, cy: 0, scale: 1, angle: 0 },
           pins: [],
         };
-        s.status = `已清除 ${key.toUpperCase()} 面贴图`;
+        s.status = tr`已清除 ${key.toUpperCase()} 面贴图`;
       });
       return { ok: true };
     },
@@ -3752,8 +4269,8 @@ function recordHistory(options = {}) {
       update((s) => {
         s.rotationSnapStep = next;
         s.status = next
-          ? `旋转步长 ${next}°（拖动旋转环按此吸附；Shift 临时 90°，Alt 自由）`
-          : '旋转步长：自由（Shift 临时 90°）';
+          ? tr`旋转步长 ${next}°（拖动旋转环按此吸附；Shift 临时 90°，Alt 自由）`
+          : tr('旋转步长：自由（Shift 临时 90°）');
       });
       return { ok: true, value: next };
     },
@@ -3764,7 +4281,7 @@ function recordHistory(options = {}) {
       if (state.foldStepIncrement === next) return { ok: true, unchanged: true, value: next };
       edit((s) => {
         s.foldStepIncrement = next;
-        s.status = `折叠刻度步长 ${next}°（拖动折叠刻度时按该角度吸附）`;
+        s.status = tr`折叠刻度步长 ${next}°（拖动折叠刻度时按该角度吸附）`;
       });
       return { ok: true, value: next };
     },
@@ -3774,8 +4291,28 @@ function recordHistory(options = {}) {
       if (state.showGrid === on) return;
       update((s) => {
         s.showGrid = on;
-        s.status = on ? '已显示 z=0 参考网格' : '已隐藏 z=0 参考网格';
+        s.status = on ? tr('已显示 z=0 参考网格') : tr('已隐藏 z=0 参考网格');
       });    },
+
+    setGridStep(value) {
+      const next = normalizeGridStep(value);
+      if (state.gridStep === next) return { ok: true, unchanged: true };
+      update((s) => {
+        s.gridStep = next;
+        s.status = tr`网格间距 ${next}`;
+      });
+      return { ok: true, gridStep: next };
+    },
+
+    setGridSnap(value) {
+      const next = normalizeGridSnap(value);
+      if (state.gridSnap === next) return { ok: true, unchanged: true };
+      update((s) => {
+        s.gridSnap = next;
+        s.status = next ? tr('已开启网格吸附（图纸）') : tr('已关闭网格吸附（图纸）');
+      });
+      return { ok: true, gridSnap: next };
+    },
 
     /** 是否显示 SVG 导入参考线。 */
     setShowGuides(on) {
@@ -3783,7 +4320,7 @@ function recordHistory(options = {}) {
       if (state.showGuides === next) return { ok: true, unchanged: true };
       edit((s) => {
         s.showGuides = next;
-        s.status = next ? '已显示 SVG 参考线' : '已隐藏 SVG 参考线';
+        s.status = next ? tr('已显示 SVG 参考线') : tr('已隐藏 SVG 参考线');
       });
       return { ok: true, showGuides: next };
     },
@@ -3798,7 +4335,7 @@ function recordHistory(options = {}) {
       if (state.referenceOnTop === next) return { ok: true, unchanged: true };
       edit((s) => {
         s.referenceOnTop = next;
-        s.status = next ? '参考图已置顶（仅 2D，可用参考图透明度透看零件）' : '参考图已置底';
+        s.status = next ? tr('参考图已置顶（仅 2D，可用参考图透明度透看零件）') : tr('参考图已置底');
       }, { history: false });
       return { ok: true, referenceOnTop: next };
     },
@@ -3809,7 +4346,7 @@ function recordHistory(options = {}) {
       if (state.svgCurveSegments === next) return { ok: true, unchanged: true, value: next };
       edit((s) => {
         s.svgCurveSegments = next;
-        s.status = `SVG 曲线精度已设为 ${next} 段/整圆（下次导入生效）`;
+        s.status = tr`SVG 曲线精度已设为 ${next} 段/整圆（下次导入生效）`;
       });
       return { ok: true, value: next };
     },
@@ -3822,7 +4359,7 @@ function recordHistory(options = {}) {
       }
       const loose = Object.keys(state.lineSegs || {}).filter((id) => !owned.has(id));
       if (loose.length === 0) {
-        status('没有可清除的参考线');
+        status(tr('没有可清除的参考线'));
         return { ok: true, removedSegments: 0, removedVertices: 0 };
       }
       let removedVertices = 0;
@@ -3840,7 +4377,7 @@ function recordHistory(options = {}) {
           }
         }
         s.selectedEdgeIds = [];
-        s.status = `已清除 ${loose.length} 条参考线、${removedVertices} 个孤立顶点`;
+        s.status = tr`已清除 ${loose.length} 条参考线、${removedVertices} 个孤立顶点`;
       });
       return { ok: true, removedSegments: loose.length, removedVertices };
     },
@@ -3856,7 +4393,7 @@ function recordHistory(options = {}) {
         // 只改自己的开关：子孙的 visible 保持原值，靠「祖先隐藏 → 整棵子树不可见」推导。
         s.parts[partId] = { ...s.parts[partId], visible: on };
         if (!on) clearHiddenSubtreeRefs(s, partId);
-        s.status = `${on ? '已显示零件' : '已隐藏零件'} ${partId}`;
+        s.status = `${on ? tr('已显示零件') : tr('已隐藏零件')} ${partId}`;
       });
       return { ok: true, visible: on };
     },
@@ -3880,7 +4417,7 @@ function recordHistory(options = {}) {
       edit((s) => {
         s.parts[rootId] = { ...s.parts[rootId], visible: on };
         if (!on) clearHiddenSubtreeRefs(s, rootId);
-        s.status = `${on ? '已显示' : '已隐藏'}装配组 ${rootId}（${group.length} 个零件，子孙继承跟随）`;
+        s.status = tr`${on ? '已显示' : '已隐藏'}装配组 ${rootId}（${group.length} 个零件，子孙继承跟随）`;
       });
       return { ok: true, visible: on, count: group.length };
     },
@@ -3891,7 +4428,7 @@ function recordHistory(options = {}) {
       if (normalized === state.edgeColor) return { ok: true, unchanged: true };
       edit((s) => {
         s.edgeColor = normalized;
-        s.status = `边线颜色已设为 ${normalized}`;
+        s.status = tr`边线颜色已设为 ${normalized}`;
       });
       return { ok: true };
     },
@@ -3900,7 +4437,7 @@ function recordHistory(options = {}) {
       if (next === state.edgeWidth) return { ok: true, unchanged: true };
       edit((s) => {
         s.edgeWidth = next;
-        s.status = `边线粗细已设为 ${next}px`;
+        s.status = tr`边线粗细已设为 ${next}px`;
       });
       return { ok: true };
     },
@@ -3909,7 +4446,7 @@ function recordHistory(options = {}) {
       if (next === state.edgeOccludedOpacity) return { ok: true, unchanged: true };
       edit((s) => {
         s.edgeOccludedOpacity = next;
-        s.status = `被遮挡边线不透明度已设为 ${next}`;
+        s.status = tr`被遮挡边线不透明度已设为 ${next}`;
       });
       return { ok: true };
     },
@@ -3918,7 +4455,7 @@ function recordHistory(options = {}) {
       if (next === state.edgeSmoothAngle) return { ok: true, unchanged: true };
       edit((s) => {
         s.edgeSmoothAngle = next;
-        s.status = next > 0 ? `平缓边线已设为忽略 ${next}° 以下` : '已关闭平缓边线过滤';
+        s.status = next > 0 ? tr`平缓边线已设为忽略 ${next}° 以下` : tr('已关闭平缓边线过滤');
       });
       return { ok: true };
     },
@@ -3933,8 +4470,8 @@ function recordHistory(options = {}) {
       const subtree = [partId, ...descendants(state.parts, partId)];
       edit((s) => {
         for (const id of subtree) transformPartGeometry2D(s, id, transform);
-        const label = transform.type === 'translate' ? '移动' : '旋转';
-        s.status = `已${label}零件 ${partId}${subtree.length > 1 ? ` 及其 ${subtree.length - 1} 个子零件` : ''}`;
+        const label = transform.type === 'translate' ? tr('移动') : tr('旋转');
+        s.status = tr`已${label}零件 ${partId}${subtree.length > 1 ? tr` 及其 ${subtree.length - 1} 个子零件` : ''}`;
       });
       return { ok: true, affected: subtree };
     },
@@ -3947,7 +4484,7 @@ function recordHistory(options = {}) {
       if (current[face] === normalized) return { ok: true, unchanged: true };
       edit((s) => {
         s.colors = { ...DEFAULT_COLORS, ...(s.colors || {}), [face]: normalized };
-        s.status = `${face === 'a' ? 'A 面' : face === 'b' ? 'B 面' : '侧面'}颜色已设为 ${normalized}`;
+        s.status = tr`${face === 'a' ? 'A 面' : face === 'b' ? 'B 面' : '侧面'}颜色已设为 ${normalized}`;
       });
       return { ok: true, colors: state.colors };
     },
@@ -3958,7 +4495,7 @@ function recordHistory(options = {}) {
       if (state.showNormals === on) return;
       update((s) => {
         s.showNormals = on;
-        s.status = on ? '已显示所有零件法线（箭头指向 A 面 +Z）' : '已隐藏法线箭头';
+        s.status = on ? tr('已显示所有零件法线（箭头指向 A 面 +Z）') : tr('已隐藏法线箭头');
       });
     },
     undo() {
@@ -3968,7 +4505,7 @@ function recordHistory(options = {}) {
       if (history.future.length > history.limit) history.future.shift();
       history.lastAt = 0;
       history.lastGroup = null;
-      previous.status = '已撤销上一步';
+      previous.status = tr('已撤销上一步');
       emit(previous);
       scheduleSave();
       return { ok: true };
@@ -3981,7 +4518,7 @@ function recordHistory(options = {}) {
       if (history.past.length > history.limit) history.past.shift();
       history.lastAt = 0;
       history.lastGroup = null;
-      next.status = '已重做上一步';
+      next.status = tr('已重做上一步');
       emit(next);
       scheduleSave();
       return { ok: true };
@@ -3998,7 +4535,7 @@ function recordHistory(options = {}) {
         }
         s.hoverPartId = null;
         s.hoverEdgeId = null;
-        s.status = '已复位到出厂姿态：折叠、位置与旋转归零（关键帧不变）';
+        s.status = tr('已复位到出厂姿态：折叠、位置与旋转归零（关键帧不变）');
       });
     },
 
@@ -4026,12 +4563,12 @@ function recordHistory(options = {}) {
                 points: chain.map((q) => [q[0], q[1]]),
                 reverse: !atTail,
               };
-              s.status = '已从该点起笔；下一个落点会接上这条草稿链';
+              s.status = tr('已从该点起笔；下一个落点会接上这条草稿链');
               return;
             }
           }
         }
-        s.status = '已从该点起笔';
+        s.status = tr('已从该点起笔');
       }, { historyGroup: nextHistoryGroup('draw-start-point') });
       return { ok: true };
     },
@@ -4134,7 +4671,7 @@ function recordHistory(options = {}) {
       let moved = false;
       edit((s) => {
         moved = moveEditPointInState(s, descriptor, p);
-        if (moved) s.status = '已移动编辑点';
+        if (moved) s.status = tr('已移动编辑点');
       }, {
         history: options.history !== false,
         historyGroup: options.historyGroup || ('edit-point-' + Date.now() + '-' + state.editSelection?.vertexId + '-' + state.editSelection?.index),
@@ -4151,7 +4688,7 @@ function recordHistory(options = {}) {
           if (!descriptor || !Array.isArray(entry.target)) continue;
           if (moveEditPointInState(s, descriptor, entry.target)) moved += 1;
         }
-        if (moved > 0) s.status = '已移动编辑点';
+        if (moved > 0) s.status = tr('已移动编辑点');
       }, {
         history: options.history !== false,
         historyGroup: options.historyGroup || ('edit-points-' + Date.now()),
@@ -4160,7 +4697,7 @@ function recordHistory(options = {}) {
     },
     finishContour() {
       if (state.drawPoints.length < 3) {
-        status('轮廓至少需要 3 个顶点');
+        status(tr('轮廓至少需要 3 个顶点'));
         return { ok: false, error: 'too-few-points' };
       }
       let ring;
@@ -4170,7 +4707,7 @@ function recordHistory(options = {}) {
         ring = state.drawPoints.map((p) => [p[0], p[1]]);
       }
       if (!ring || ring.length < 3) {
-        status('轮廓无效：顶点不足或重合');
+        status(tr('轮廓无效：顶点不足或重合'));
         return { ok: false, error: 'invalid-ring' };
       }
       edit((s) => {
@@ -4179,7 +4716,7 @@ function recordHistory(options = {}) {
         s.drawResume = null;
         s.drawPreview = null;
         s.snapVertexId = null;
-        s.status = `已完成轮廓 ${s.drawContours.length}；点击「生成零件」按奇偶规则合并`;
+        s.status = tr`已完成轮廓 ${s.drawContours.length}；点击「生成零件」按奇偶规则合并`;
       }, { historyGroup: 'finish-contour-' + Date.now() });
       return { ok: true };
     },
@@ -4193,7 +4730,7 @@ function recordHistory(options = {}) {
         edit((s) => {
           s.drawPoints = [...s.drawPoints];
           s.drawPoints.splice(index + 1, 0, p);
-          s.status = '已在当前轮廓插入一点';
+          s.status = tr('已在当前轮廓插入一点');
         }, { historyGroup: nextHistoryGroup('draw-insert') });
         return { ok: true };
       }
@@ -4210,7 +4747,7 @@ function recordHistory(options = {}) {
             next.splice(pi + 1, 0, p);
             return next;
           });
-          s.status = '已在草稿链插入一点';
+          s.status = tr('已在草稿链插入一点');
         }, { historyGroup: nextHistoryGroup('open-insert') });
         return { ok: true };
       }
@@ -4225,7 +4762,7 @@ function recordHistory(options = {}) {
         next.splice(pi + 1, 0, p);
         edit((s) => {
           s.drawContours = s.drawContours.map((item, index) => (index === ci ? closeRing(next) : item));
-          s.status = '已在已完成轮廓插入一点';
+          s.status = tr('已在已完成轮廓插入一点');
         }, { historyGroup: nextHistoryGroup('contour-insert') });
         return { ok: true };
       }
@@ -4240,7 +4777,7 @@ function recordHistory(options = {}) {
         edit((s) => {
           s.drawPoints = s.drawPoints.filter((_, i) => i !== index);
           if (s.drawPoints.length === 0) s.drawPreview = null;
-          s.status = '已删除草稿点';
+          s.status = tr('已删除草稿点');
         }, { historyGroup: nextHistoryGroup('draw-remove') });
         return { ok: true };
       }
@@ -4254,7 +4791,7 @@ function recordHistory(options = {}) {
           s.draftOpenChains = s.draftOpenChains
             .map((points, index) => (index === ci ? points.filter((_, i) => i !== pi) : points))
             .filter((points) => points.length > 0);
-          s.status = '已删除草稿点';
+          s.status = tr('已删除草稿点');
         }, { historyGroup: nextHistoryGroup('open-remove') });
         return { ok: true };
       }
@@ -4264,14 +4801,14 @@ function recordHistory(options = {}) {
         if (!Array.isArray(ring)) return { ok: false, error: 'bad-contour' };
         const base = openRing(ring);
         if (base.length <= 3) {
-          status('轮廓至少保留 3 个顶点；要删除请先「清除绘图」');
+          status(tr('轮廓至少保留 3 个顶点；要删除请先「清除绘图」'));
           return { ok: false, error: 'too-few-points' };
         }
         const pi = Number(target.pointIndex) % base.length;
         const next = base.filter((_, index) => index !== pi);
         edit((s) => {
           s.drawContours = s.drawContours.map((item, index) => (index === ci ? closeRing(next) : item));
-          s.status = '已删除轮廓顶点';
+          s.status = tr('已删除轮廓顶点');
         }, { historyGroup: nextHistoryGroup('contour-remove') });
         return { ok: true };
       }
@@ -4283,7 +4820,7 @@ function recordHistory(options = {}) {
       edit((s) => {
         s.drawPoints = s.drawPoints.slice(0, -1);
         s.drawPreview = null;
-        s.status = s.drawPoints.length ? '已撤销上一点' : '已清空当前轮廓';
+        s.status = s.drawPoints.length ? tr('已撤销上一点') : tr('已清空当前轮廓');
       }, { historyGroup: nextHistoryGroup('draw-undo-point') });
       return { ok: true };
     },
@@ -4299,7 +4836,7 @@ function recordHistory(options = {}) {
           s.drawPreview = null;
           s.drawSnapType = null;
           s.snapVertexId = null;
-          s.status = resumed ? '已取消橡皮筋（源草稿链保持原样）' : '已取消橡皮筋';
+          s.status = resumed ? tr('已取消橡皮筋（源草稿链保持原样）') : tr('已取消橡皮筋');
         }, { historyGroup: nextHistoryGroup('draw-cancel-chain') });
         return { ok: true, count, canceled: true };
       }
@@ -4311,7 +4848,7 @@ function recordHistory(options = {}) {
         s.drawPreview = null;
         s.drawSnapType = null;
         s.snapVertexId = null;
-        s.status = `已结束当前草稿链（保留 ${Math.max(0, count - 1)} 段线），可从别处继续落点`;
+        s.status = tr`已结束当前草稿链（保留 ${Math.max(0, count - 1)} 段线），可从别处继续落点`;
       }, { historyGroup: nextHistoryGroup('draw-end-chain') });
       return { ok: true, count };
     },
@@ -4332,7 +4869,7 @@ function recordHistory(options = {}) {
       // 起笔的源链本身就是目标链：点它的另一端 = 直接闭合（>=3 点）
       if (resume && sourceIndex === target.chainIndex) {
         if (chain.length < 3) {
-          status('至少 3 个点才能闭合成环');
+          status(tr('至少 3 个点才能闭合成环'));
           return { ok: false, error: 'too-few-points' };
         }
         edit((s) => {
@@ -4341,7 +4878,7 @@ function recordHistory(options = {}) {
           s.drawResume = null;
           s.drawPreview = null;
           s.drawSnapType = null;
-          s.status = '已闭合草稿环';
+          s.status = tr('已闭合草稿环');
         }, { historyGroup: nextHistoryGroup('draw-close-ring') });
         return { ok: true, closed: true };
       }
@@ -4373,8 +4910,8 @@ function recordHistory(options = {}) {
         s.drawSnapType = null;
         s.snapVertexId = null;
         s.status = closes
-          ? '已连回已有开放点并闭合，本次绘制结束'
-          : '已连回已有开放点，本次绘制结束';
+          ? tr('已连回已有开放点并闭合，本次绘制结束')
+          : tr('已连回已有开放点，本次绘制结束');
       }, { historyGroup: nextHistoryGroup('draw-join-open') });
       return { ok: true };
     },
@@ -4454,7 +4991,7 @@ function recordHistory(options = {}) {
           s.drawSnapType = null;
           s.snapVertexId = null;
         }
-        s.status = removed > 0 ? `已擦除框内 ${removed} 个草稿点` : '框内没有草稿点';
+        s.status = removed > 0 ? tr`已擦除框内 ${removed} 个草稿点` : tr('框内没有草稿点');
       }, { historyGroup: nextHistoryGroup('draft-erase-box') });
       return { ok: true, removed };
     },
@@ -4475,7 +5012,7 @@ function recordHistory(options = {}) {
       let ok = false;
       edit((s) => {
         ok = removeDraftSegmentInState(s, target).ok;
-        if (ok) s.status = '已删除草稿线段';
+        if (ok) s.status = tr('已删除草稿线段');
       }, { historyGroup: nextHistoryGroup('draft-segment') });
       return ok ? { ok: true } : { ok: false, error: 'bad-target' };
     },
@@ -4494,9 +5031,9 @@ function recordHistory(options = {}) {
       let result = null;
       edit((s) => {
         result = addDraftSegmentInState(s, va.pos, vb.pos, { toggle: false });
-        if (result.removed) s.status = '已从草稿移除该参考边';
-        else if (result.closed) s.status = '已用参考边闭合一条草稿环';
-        else s.status = '已把参考边加入草稿';
+        if (result.removed) s.status = tr('已从草稿移除该参考边');
+        else if (result.closed) s.status = tr('已用参考边闭合一条草稿环');
+        else s.status = tr('已把参考边加入草稿');
       }, { historyGroup: nextHistoryGroup('pick-edge') });
       return result || { ok: false };
     },
@@ -4511,24 +5048,24 @@ function recordHistory(options = {}) {
         const active = s.drawPoints || [];
         if (active.length > 0) {
           if (nearPoint(active[active.length - 1], p, 1e-6)) {
-            s.status = '该顶点已在当前链末尾';
+            s.status = tr('该顶点已在当前链末尾');
             return;
           }
           if (nearPoint(active[0], p, 1e-6)) {
             if (active.length >= 3) {
               closeChainInState(s, 'chain', -1, active);
-              s.status = '已闭合草稿环';
+              s.status = tr('已闭合草稿环');
             } else {
-              s.status = '至少 3 个点才能闭合成环';
+              s.status = tr('至少 3 个点才能闭合成环');
             }
             return;
           }
           if (active.slice(1, -1).some((candidate) => nearPoint(candidate, p, 1e-6))) {
-            s.status = '该顶点已在当前链上';
+            s.status = tr('该顶点已在当前链上');
             return;
           }
           s.drawPoints = [...active, p];
-          s.status = '已加入参考顶点到当前链';
+          s.status = tr('已加入参考顶点到当前链');
           return;
         }
         // 没有当前链：优先从一条端点匹配的开放链接着画
@@ -4538,11 +5075,11 @@ function recordHistory(options = {}) {
           if (!end) continue;
           s.drawPoints = end === 'tail' ? chains[i].slice() : chains[i].slice().reverse();
           s.draftOpenChains = chains.filter((_, index) => index !== i);
-          s.status = '已从该参考顶点继续';
+          s.status = tr('已从该参考顶点继续');
           return;
         }
         s.drawPoints = [p];
-        s.status = '已从参考顶点开始新链';
+        s.status = tr('已从参考顶点开始新链');
       }, { historyGroup: nextHistoryGroup('pick-vertex') });
       return { ok: true };
     },
@@ -4563,12 +5100,12 @@ function recordHistory(options = {}) {
         if (va && vb && isFinitePoint(va.pos) && isFinitePoint(vb.pos)) edges.push([va.pos, vb.pos]);
       }
       if (edges.length === 0) {
-        status('框选内没有可加入的参考边');
+        status(tr('框选内没有可加入的参考边'));
         return { ok: true, changed: 0 };
       }
       edit((s) => {
         for (const [a, b] of edges) addDraftSegmentInState(s, a, b, { toggle: false });
-        s.status = `已把 ${edges.length} 条参考边加入草稿`;
+        s.status = tr`已把 ${edges.length} 条参考边加入草稿`;
       }, { historyGroup: nextHistoryGroup('pick-marquee') });
       return { ok: true, edges: edges.length };
     },
@@ -4584,7 +5121,7 @@ function recordHistory(options = {}) {
       if (!seg || seg.guide !== true) return { ok: false, error: 'not-guide-edge' };
       const cycle = findGuideCycleEdges(state, edgeId);
       if (!cycle.ok) {
-        status('该边不在任何闭环中');
+        status(tr('该边不在任何闭环中'));
         return cycle;
       }
       edit((s) => {
@@ -4595,7 +5132,7 @@ function recordHistory(options = {}) {
           if (!va || !vb || !isFinitePoint(va.pos) || !isFinitePoint(vb.pos)) continue;
           addDraftSegmentInState(s, va.pos, vb.pos, { toggle: false });
         }
-        s.status = `已把闭环 ${cycle.edgeIds.length} 条边加入草稿`;
+        s.status = tr`已把闭环 ${cycle.edgeIds.length} 条边加入草稿`;
       }, { historyGroup: nextHistoryGroup('pick-cycle') });
       return { ok: true, edgeIds: cycle.edgeIds };
     },
@@ -4605,10 +5142,10 @@ function recordHistory(options = {}) {
       const pendingInferred = Array.isArray(state.inferredRings) ? state.inferredRings : [];
       if (!info.rings.length && pendingInferred.length === 0) {
         const reason = info.error === 'branch'
-          ? '生成零件：草稿有分叉点，请先删除多余线段'
+          ? tr('生成零件：草稿有分叉点，请先删除多余线段')
           : info.error === 'open-chain'
-            ? '生成零件：草稿还没有形成闭环'
-            : '没有可生成的轮廓：请先在图纸模式绘制并完成轮廓';
+            ? tr('生成零件：草稿还没有形成闭环')
+            : tr('没有可生成的轮廓：请先在图纸模式绘制并完成轮廓');
         status(reason);
         return { ok: false, error: info.error || 'no-rings', info };
       }
@@ -4617,10 +5154,10 @@ function recordHistory(options = {}) {
       const allRings = uniqueRings(inferredRings, info.rings);
       if (!allRings.length) {
         const reason = info.error === 'branch'
-          ? '生成零件：草稿有分叉点，请先删除多余线段'
+          ? tr('生成零件：草稿有分叉点，请先删除多余线段')
           : info.error === 'open-chain'
-            ? '生成零件：草稿还没有形成闭环'
-            : '没有可生成的轮廓：请先在图纸模式绘制并完成轮廓';
+            ? tr('生成零件：草稿还没有形成闭环')
+            : tr('没有可生成的轮廓：请先在图纸模式绘制并完成轮廓');
         status(reason);
         return { ok: false, error: info.error || 'no-rings', info };
       }
@@ -4628,11 +5165,11 @@ function recordHistory(options = {}) {
       try {
         groups = evenOddRings(allRings);
       } catch (err) {
-        status(`轮廓合并失败：${err?.message || err}`);
+        status(tr`轮廓合并失败：${err?.message || err}`);
         return { ok: false, error: 'merge-failed' };
       }
       if (!groups || !groups.length) {
-        status('轮廓合并失败：未生成有效零件');
+        status(tr('轮廓合并失败：未生成有效零件'));
         return { ok: false, error: 'merge-failed' };
       }
       let created = 0;
@@ -4656,7 +5193,7 @@ function recordHistory(options = {}) {
         s.drawPreview = null;
         s.drawSnapType = null;
         s.snapVertexId = null;
-        s.status = `已生成 ${created} 个零件，草图已清空（可撤销）`;
+        s.status = tr`已生成 ${created} 个零件，草图已清空（可撤销）`;
       });
       return { ok: true, count: created, rings: info.rings.length };
     },
@@ -4716,7 +5253,7 @@ function recordHistory(options = {}) {
       if (!seg || seg.guide !== true) return { ok: false, error: 'not-guide-edge' };
       const cycle = findGuideCycleEdges(state, edgeId);
       if (!cycle.ok) {
-        status('该边不在任何闭环中');
+        status(tr('该边不在任何闭环中'));
         return cycle;
       }
       edit((s) => {
@@ -4730,7 +5267,7 @@ function recordHistory(options = {}) {
         s.excludedGuideEdgeIds = Array.from(excluded);
         const info = buildGuideSelectionInfo(s);
         s.guideSelectionStatus = compactGuideSelectionStatus(info);
-        s.status = `已选中闭环 ${cycle.edgeIds.length} 条边`;
+        s.status = tr`已选中闭环 ${cycle.edgeIds.length} 条边`;
       }, { historyGroup: nextHistoryGroup('guide-cycle') });
       return { ok: true, edgeIds: cycle.edgeIds };
     },
@@ -4744,7 +5281,7 @@ function recordHistory(options = {}) {
         s.selectedGuideEdgeIds = [];
         s.excludedGuideEdgeIds = [];
         s.guideSelectionStatus = null;
-        s.status = '已清空 SVG 选点';
+        s.status = tr('已清空 SVG 选点');
       }, { historyGroup: nextHistoryGroup('guide-clear') });
     },
     guideSelectionInfo() {
@@ -4755,14 +5292,14 @@ function recordHistory(options = {}) {
       const info = buildGuideSelectionInfo(state);
       if (!info.ok) {
         const message = info.error === 'open-chain'
-          ? `SVG 选边没有闭合环（已忽略 ${info.ignoredEdgeCount || 0} 条悬边/桥）`
+          ? tr`SVG 选边没有闭合环（已忽略 ${info.ignoredEdgeCount || 0} 条悬边/桥）`
           : info.error === 'branch'
-            ? `删除悬边后仍有分叉：有 ${info.branch.length} 个顶点度数大于 2`
+            ? tr`删除悬边后仍有分叉：有 ${info.branch.length} 个顶点度数大于 2`
             : info.error === 'no-edges'
-              ? 'SVG 选边没有有效边：至少需要直线上两个顶点都被选中'
+              ? tr('SVG 选边没有有效边：至少需要直线上两个顶点都被选中')
               : info.error === 'too-few-vertices'
-                ? 'SVG 选边形成的闭环顶点不足 3 个'
-                : 'SVG 选边没有形成完整闭环';
+                ? tr('SVG 选边形成的闭环顶点不足 3 个')
+                : tr('SVG 选边没有形成完整闭环');
         status(message);
         return { ok: false, error: info.error, info };
       }
@@ -4771,11 +5308,11 @@ function recordHistory(options = {}) {
       try {
         groups = evenOddRings(contours);
       } catch (err) {
-        status(`SVG 选边合并失败：${err?.message || err}`);
+        status(tr`SVG 选边合并失败：${err?.message || err}`);
         return { ok: false, error: 'merge-failed' };
       }
       if (!groups || !groups.length) {
-        status('SVG 选边合并失败：未生成有效零件');
+        status(tr('SVG 选边合并失败：未生成有效零件'));
         return { ok: false, error: 'merge-failed' };
       }
       let created = 0;
@@ -4792,9 +5329,9 @@ function recordHistory(options = {}) {
         s.selectedGuideEdgeIds = [];
         s.excludedGuideEdgeIds = [];
         s.guideSelectionStatus = null;
-        s.status = `已从 SVG 选边生成 ${created} 个零件（${info.cycles.length} 个闭环` +
-          (Array.isArray(info.autoClosed) && info.autoClosed.length > 0 ? `，自动闭合 ${info.autoClosed.length} 个缺口` : '') +
-          (info.ignoredEdgeCount ? `，忽略 ${info.ignoredEdgeCount} 条悬边/桥` : '') + '）';
+        s.status = tr`已从 SVG 选边生成 ${created} 个零件（${info.cycles.length} 个闭环` +
+          (Array.isArray(info.autoClosed) && info.autoClosed.length > 0 ? tr`，自动闭合 ${info.autoClosed.length} 个缺口` : '') +
+          (info.ignoredEdgeCount ? tr`，忽略 ${info.ignoredEdgeCount} 条悬边/桥` : '') + '）';
       });
       return { ok: true, count: created, cycles: info.cycles.length, ignoredEdgeCount: info.ignoredEdgeCount };
     },
@@ -4805,7 +5342,7 @@ function recordHistory(options = {}) {
       const pointCount = Array.isArray(state.drawPoints) ? state.drawPoints.length : 0;
       const openCount = Array.isArray(state.draftOpenChains) ? state.draftOpenChains.length : 0;
       if (contourCount === 0 && inferredCount === 0 && pointCount === 0 && openCount === 0) {
-        status('没有可清除的绘图');
+        status(tr('没有可清除的绘图'));
         return { ok: false, error: 'empty' };
       }
       edit((s) => {
@@ -4817,7 +5354,7 @@ function recordHistory(options = {}) {
         s.drawResume = null;
         s.drawPreview = null;
         s.snapVertexId = null;
-        s.status = `已清除 ${contourCount} 个已完成轮廓${pointCount > 0 ? '和当前草稿' : ''}`;
+        s.status = tr`已清除 ${contourCount} 个已完成轮廓${pointCount > 0 ? '和当前草稿' : ''}`;
       }, { historyGroup: 'clear-drawings-' + Date.now() });
       return { ok: true, contourCount, pointCount, openCount };
     },
@@ -4827,29 +5364,35 @@ function recordHistory(options = {}) {
         s.drawResume = null;
         s.drawPreview = null;
         s.snapVertexId = null;
-        s.status = s.drawContours.length ? '已取消当前轮廓（已完成轮廓仍保留）' : '已取消绘制';
+        s.status = s.drawContours.length ? tr('已取消当前轮廓（已完成轮廓仍保留）') : tr('已取消绘制');
       }, { historyGroup: 'cancel-draw-' + Date.now() });
     },
 
     // —— 数据 ——
-    importSvgText(text, name = 'reference.svg') {
+    importSvgText(text, name = 'reference.svg', options = {}) {
+      const opts = options && typeof options === 'object' ? options : {};
+      const curveSegments = normalizeSvgCurveSegments(
+        opts.curveSegments !== undefined ? opts.curveSegments : state.svgCurveSegments,
+      );
+      const autoOptimize = opts.autoOptimize !== false;
+      const clearGuides = opts.clearGuides !== false;
       if (typeof text !== 'string' || !text.trim()) {
-        status('SVG 内容为空');
+        status(tr('SVG 内容为空'));
         return { ok: false, error: 'empty' };
       }
       let parsed;
       try {
-        parsed = parseSvg(text, { curveSegments: state.svgCurveSegments });
+        parsed = parseSvg(text, { curveSegments });
       } catch (err) {
-        status(`SVG 解析失败：${err?.message || err}`);
+        status(tr`SVG 解析失败：${err?.message || err}`);
         return { ok: false, error: 'parse-failed' };
       }
       if (!parsed || !parsed.ok) {
-        status(`SVG 解析失败：${parsed?.error || '不是有效的 SVG 直线图'}`);
+        status(tr`SVG 解析失败：${parsed?.error || '不是有效的 SVG 直线图'}`);
         return { ok: false, error: parsed?.error || 'parse-failed' };
       }
       if (!parsed.segments || !parsed.segments.length) {
-        status('SVG 中没有可用的直线段（仅支持 <line> 与直线 <path>）');
+        status(tr('SVG 中没有可用的直线段（仅支持 <line> 与直线 <path>）'));
         return { ok: false, error: 'no-segments' };
       }
       let merged;
@@ -4864,19 +5407,21 @@ function recordHistory(options = {}) {
           b: [seg.b[0] * importScale, -seg.b[1] * importScale],
         }));
         merged = splitAndMerge(worldSegments);
-        // 烘焙整理：贴合拆分（长边中间搭着别的线段端点）+ 共线合并（同一直线多余点）。
-        // 只动参考线图层，让选线推测的图拓扑和目测一致。
-        const normalized = normalizeGuideGraph(merged);
-        merged = normalized.graph;
-        guideCleanStats = normalized.stats;
+        // 自动优化（旧「一键优化」的升级入口）：贴合拆分 + 共线合并。
+        // 基础 splitAndMerge 始终执行；关闭自动优化时保留更多节点/线头。
+        if (autoOptimize) {
+          const normalized = normalizeGuideGraph(merged);
+          merged = normalized.graph;
+          guideCleanStats = normalized.stats;
+        }
       } catch (err) {
-        status(`SVG 线段求交失败：${err?.message || err}`);
+        status(tr`SVG 线段求交失败：${err?.message || err}`);
         return { ok: false, error: 'split-failed' };
       }
       const idMap = {};
       edit((s) => {
-        // 替换旧参考层（旧的 SVG 参考线 / PNG 图与变换全部清掉，零件保留）
-        removeGuideLayer(s);
+        // 替换旧参考层；参考线按“同时清空”开关决定是否删除，PNG 图始终替换。
+        if (clearGuides) removeGuideLayer(s);
         s.selectedGuideVertexIds = [];
         s.selectedGuideEdgeIds = [];
         s.excludedGuideEdgeIds = [];
@@ -4904,6 +5449,7 @@ function recordHistory(options = {}) {
         s.referenceRotation = 0;
         s.referenceEdit = false;
         s.showGuides = true;
+        s.svgCurveSegments = curveSegments;
         for (const v of Object.values(merged.vertices || {})) {
           const id = nextId(s, 'vertex').id;
           s.counters.vertex = (s.counters.vertex || 1) + 1;
@@ -4920,10 +5466,10 @@ function recordHistory(options = {}) {
         }
         const stats = parsed.stats || {};
         const shapeCount = Number.isFinite(stats.shapes) ? stats.shapes : null;
-        s.status = `SVG 导入完成：${shapeCount !== null ? `${shapeCount} 个形状，` : ''}新增 ${
+        s.status = tr`SVG 导入完成：${shapeCount !== null ? tr`${shapeCount} 个形状，` : ''}新增 ${
           Object.keys(merged.vertices || {}).length
         } 个可吸附顶点、${Object.keys(merged.lineSegs || {}).length} 条参考线（曲线精度 ${
-          state.svgCurveSegments
+          curveSegments
         } 段/整圆）` + guideCleanNote(guideCleanStats) + referenceImportNote(state, importScale);
       });
       return {
@@ -4939,7 +5485,7 @@ function recordHistory(options = {}) {
         (id) => state.lineSegs[id] && state.lineSegs[id].guide === true,
       );
       if (guideSegIds.length === 0) {
-        status('没有可整理的 SVG 参考线');
+        status(tr('没有可整理的 SVG 参考线'));
         return { ok: false, error: 'no-guides' };
       }
       const graph = { vertices: {}, lineSegs: {} };
@@ -4958,7 +5504,7 @@ function recordHistory(options = {}) {
       const normalized = normalizeGuideGraph(graph);
       const stats = normalized.stats;
       if (!stats.mergedVertices && !stats.splitCuts) {
-        status('参考线已经是最简形式，无需整理');
+        status(tr('参考线已经是最简形式，无需整理'));
         return { ok: true, unchanged: true, stats };
       }
       edit((s) => {
@@ -4987,20 +5533,22 @@ function recordHistory(options = {}) {
         s.selectedGuideEdgeIds = [];
         s.excludedGuideEdgeIds = [];
         s.guideSelectionStatus = null;
-        s.status = `参考线已整理：${guideCleanSummary(stats)}`;
+        s.status = tr`参考线已整理：${guideCleanSummary(stats)}`;
       });
       return { ok: true, stats };
     },
     /** 导入 PNG/JPEG 参考图（dataURL 仅当前会话；尺寸/变换写入持久化元数据）。 */
-    importReferenceImage(dataUrl, width, height, name) {
+    importReferenceImage(dataUrl, width, height, name, options = {}) {
+      const opts = options && typeof options === 'object' ? options : {};
+      const clearGuides = opts.clearGuides !== false;
       const w = Number(width);
       const h = Number(height);
       if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
-        status('参考图导入失败：不是有效的图片 dataURL');
+        status(tr('参考图导入失败：不是有效的图片 dataURL'));
         return { ok: false, error: 'bad-image' };
       }
       if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
-        status('参考图导入失败：图片尺寸无效');
+        status(tr('参考图导入失败：图片尺寸无效'));
         return { ok: false, error: 'bad-size' };
       }
       const meta = normalizeReferenceMeta({ name, width: w, height: h });
@@ -5009,8 +5557,8 @@ function recordHistory(options = {}) {
       // 已校准项目：新图片按累计比例放置（1 图像像素 = 1 原始单位 × 比例）。
       const importScale = referenceImportScale(state);
       edit((s) => {
-        // 新参考图替换旧参考层（旧 SVG 参考线/旧位图都清掉，零件保留）
-        removeGuideLayer(s);
+        // 新参考图替换旧位图；参考线按“同时清空”开关决定是否删除。
+        if (clearGuides) removeGuideLayer(s);
         if (!sameSize) {
           s.referenceTransform = [importScale, 0, 0, importScale, 0, 0];
           s.referenceScale = normalizeReferenceScale(importScale);
@@ -5020,7 +5568,7 @@ function recordHistory(options = {}) {
         s.referenceMeta = meta;
         s.referenceEdit = false;
         s.showGuides = true;
-        s.status = `参考图已导入：${meta.name}（${Math.round(w)}×${Math.round(h)}，仅当前会话保留）` +
+        s.status = tr`参考图已导入：${meta.name}（${Math.round(w)}×${Math.round(h)}，仅当前会话保留）` +
           referenceImportNote(state, importScale);
       });
       return { ok: true, meta, sameSize };
@@ -5031,7 +5579,7 @@ function recordHistory(options = {}) {
       const next = on !== false;
       edit((s) => {
         s.referenceEdit = next;
-        s.status = next ? '参考图编辑：拖动可整体移动，使用工具按钮缩放/翻转/旋转' : '已退出参考图编辑';
+        s.status = next ? tr('调整参考图：拖动可整体移动，使用工具按钮缩放/翻转/旋转') : tr('已退出参考图调整');
       }, { history: false });
       return { ok: true, referenceEdit: next };
     },
@@ -5041,7 +5589,7 @@ function recordHistory(options = {}) {
       const type = op && op.type;
       if (!type) return { ok: false, error: 'bad-op' };
       if (!state.referenceImage && guideVertexIds(state).size === 0) {
-        status('没有可变换的参考图或参考线');
+        status(tr('没有可变换的参考图或参考线'));
         return { ok: false, error: 'no-reference' };
       }
       const current = normalizeReferenceTransform(state.referenceTransform);
@@ -5071,7 +5619,7 @@ function recordHistory(options = {}) {
           s.referenceTransform = IDENTITY_2D.slice();
           s.referenceScale = 1;
           s.referenceRotation = 0;
-          s.status = '参考图变换已重置';
+          s.status = tr('参考图变换已重置');
         });
         return { ok: true };
       } else {
@@ -5090,11 +5638,11 @@ function recordHistory(options = {}) {
           );
         }
         const label =
-          type === 'translate' ? '移动' :
-          type === 'scale' ? '缩放' :
-          type === 'rotate' ? '旋转' :
-          type === 'flipX' ? '水平翻转' : '垂直翻转';
-        s.status = `参考图已${label}`;
+          type === 'translate' ? tr('移动') :
+          type === 'scale' ? tr('缩放') :
+          type === 'rotate' ? tr('旋转') :
+          type === 'flipX' ? tr('水平翻转') : tr('垂直翻转');
+        s.status = tr`参考图已${label}`;
       });
       return { ok: true };
     },
@@ -5123,13 +5671,13 @@ function recordHistory(options = {}) {
         s.referenceScale = 1;
         s.referenceRotation = 0;
         s.referenceEdit = false;
-        s.status = `已清除参考图（${removedSegments} 条参考线）`;
+        s.status = tr`已清除参考图（${removedSegments} 条参考线）`;
       });
       return { ok: true, removedSegments };
     },
 
     clearAll() {
-      resetDocumentState('已清空全部数据');
+      resetDocumentState(tr('已清空全部数据'));
       return { ok: true };
     },
 
@@ -5147,7 +5695,7 @@ function recordHistory(options = {}) {
           s.parts[id] = { ...part, foldStep: -step };
           count += 1;
         }
-        s.status = `铰链取反：${count} 个零件（实验）`;
+        s.status = tr`铰链取反：${count} 个零件（实验）`;
       });
       return { ok: true, count };
     },
@@ -5157,8 +5705,8 @@ function recordHistory(options = {}) {
      * 后端版「另存为新项目」：把当前项目数据复制成一个新项目，原项目保持不变。
      * 不重置内存文档——调用方通常在成功后刷新页面切到副本。
      */
-    async duplicateProjectAs(name = '未命名项目') {
-      const projectName = typeof name === 'string' && name.trim() ? name.trim() : '未命名项目';
+    async duplicateProjectAs(name = tr('未命名项目')) {
+      const projectName = typeof name === 'string' && name.trim() ? name.trim() : tr('未命名项目');
       if (!persistence || typeof persistence.createProject !== 'function' || persistence.kind !== 'http') {
         return { ok: false, error: 'no-backend' };
       }
@@ -5171,12 +5719,12 @@ function recordHistory(options = {}) {
         const project = await persistence.createProject(data, projectName);
         return { ok: true, project };
       } catch (err) {
-        console.error('[paper-fold] 另存为新项目失败', err);
+        console.error(tr('[paper-fold] 另存为新项目失败'), err);
         return { ok: false, error: err && err.message ? err.message : String(err) };
       }
     },
-    async newProject(name = '未命名项目') {
-      const projectName = typeof name === 'string' && name.trim() ? name.trim() : '未命名项目';
+    async newProject(name = tr('未命名项目')) {
+      const projectName = typeof name === 'string' && name.trim() ? name.trim() : tr('未命名项目');
       if (persistence && typeof persistence.createProject === 'function') {
         const fresh = createState();
         const data = serializeState(fresh);
@@ -5184,14 +5732,14 @@ function recordHistory(options = {}) {
         data.showNormals = fresh.showNormals !== false;
         try {
           const project = await persistence.createProject(data, projectName);
-          resetDocumentState('已新建项目：图纸模式');
+          resetDocumentState(tr('已新建项目：图纸模式'));
           return { ok: true, project };
         } catch (err) {
-          console.error('[paper-fold] 新建磁盘项目失败', err);
+          console.error(tr('[paper-fold] 新建磁盘项目失败'), err);
           return { ok: false, error: err && err.message ? err.message : String(err) };
         }
       }
-      resetDocumentState('已新建项目：图纸模式');
+      resetDocumentState(tr('已新建项目：图纸模式'));
       return { ok: true, project: null };
     },
     getStorageKind() {
@@ -5206,38 +5754,42 @@ function recordHistory(options = {}) {
       const clean = String(name || '').trim();
       if (!clean) return { ok: false, error: 'bad-name' };
       if (!persistence || typeof persistence.rename !== 'function') {
-        update((s) => { s.status = '当前存储不支持重命名'; });
+        update((s) => { s.status = tr('当前存储不支持重命名'); });
         return { ok: false, error: 'no-persistence' };
       }
       try {
         await persistence.rename(clean);
-        update((s) => { s.status = `项目已重命名：${clean}`; });
+        update((s) => { s.status = tr`项目已重命名：${clean}`; });
         return { ok: true, name: clean };
       } catch (err) {
-        update((s) => { s.status = '重命名失败：' + (err && err.message ? err.message : String(err)); });
+        update((s) => { s.status = tr('重命名失败：') + (err && err.message ? err.message : String(err)); });
         return { ok: false, error: err && err.message ? err.message : String(err) };
       }
     },
     saveNow() {
       const pending = saveNow();
       const next = cloneState(state);
-      next.status = persistence && persistence.kind === 'http' ? '已保存到磁盘' : '已保存到本地';
+      next.status = persistence && persistence.kind === 'http' ? tr('已保存到磁盘') : tr('已保存到本地');
       emit(next);
       return pending;
     },
   };
 
-  const MODE_HINTS = {
+  const MODE_HINT_SOURCES = {
     select: '选择模式：点击零件进行选中',
     draw: '绘制模式：点击加点，点首点/Enter 完成轮廓，Ctrl+Enter 生成零件，Esc 取消',
     edit: '编辑模式：选中可见零件后拖动其轮廓点；未选中零件时编辑草稿点',
     selectPoints: '选择点：框选 SVG 参考顶点，两端都选中的边会参与闭环；再次框选切换选中',
     assignHinge: '指定铰链：先选中零件，再点击该零件自身的一条轮廓线段',
     bindParent: '绑定模式：点击画布或列表中的合法父零件直接完成绑定，点击空白取消',
+    assemble: '装配：先选子零件，再点要装配到的父零件（自动推定铰链）',
+    followTarget: '跟随：点击目标零件，选中的跟随件会保持图纸相对位置',
     fold: '折叠模式：拖拽选中的零件或使用右侧刻度控件',
     calibrate: '尺寸校准：在图纸上点击两个点，再输入真实距离',
     measure: '测量：在图纸上点击两个点；自动吸附零件端点/边线',
   };
+  const modeHint = (mode) => (MODE_HINT_SOURCES[mode] ? tr(MODE_HINT_SOURCES[mode]) : '');
+
 
   return {
     get() {

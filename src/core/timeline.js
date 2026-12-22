@@ -92,6 +92,11 @@ function normalizeKeys(rawKeys, duration, kind) {
     else if (kind === 'position') value = normalizeVec3(raw.value);
     else if (kind === 'rotation') value = normalizeQuat(raw.value);
     else if (kind === 'camera') value = normalizeTimelineCamera(raw.value);
+    else if (kind === 'visibility') value = raw.value === true ? true : raw.value === false ? false : null;
+    else if (kind === 'opacity') {
+      const n = Number(raw.value);
+      value = Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : null;
+    }
     else value = null;
     if (value === null) continue;
     if (kind === 'pose' && Object.keys(value).length === 0) continue;
@@ -122,13 +127,15 @@ function normalizeKeys(rawKeys, duration, kind) {
 function normalizeTrackChannels(rawChannels, duration, kind) {
   const channels = {};
   const source = isObject(rawChannels) ? rawChannels : {};
-  for (const channel of ['pose', 'position', 'rotation']) {
+  for (const channel of ['pose', 'position', 'rotation', 'opacity']) {
     channels[channel] = {
       keys: normalizeKeys(source[channel] && source[channel].keys, duration, channel),
     };
   }
   if (kind === 'camera') {
     channels.camera = { keys: normalizeKeys(source.camera && source.camera.keys, duration, 'camera') };
+  } else {
+    channels.visibility = { keys: normalizeKeys(source.visibility && source.visibility.keys, duration, 'visibility') };
   }
   return channels;
 }
@@ -257,6 +264,9 @@ export function sampleTimelineChannel(keys, time) {
     return interpolateCamera(before.value, after.value, t);
   }
   if (isObject(before.value)) return interpolatePose(before.value, after.value, t);
+  if (typeof before.value === 'number' && typeof after.value === 'number') {
+    return before.value + (after.value - before.value) * t;
+  }
   return around.before.value;
 }
 
@@ -414,11 +424,21 @@ function interpolateRootFree(track, t, root, state) {
   );
 }
 
+
+/** 可见性通道是步进信号：在关键帧时刻切换，不做插值。 */
+export function sampleTimelineVisibility(keys, time) {
+  const around = findAround(keys, time);
+  if (!around) return null;
+  return around.before.value;
+}
+
 /** 采样整条时间轴，返回需要覆盖的零件值 + 镜头。 */
 export function sampleTimeline(timeline, time, state) {
   const normalized = normalizeTimeline(timeline);
   const t = clampTime(time, normalized.duration);
   const parts = {};
+  const visibility = {};
+  const opacity = {};
   let camera = null;
   const roots = isObject(state && state.parts) ? state.parts : {};
   for (const track of normalized.tracks) {
@@ -429,6 +449,11 @@ export function sampleTimeline(timeline, time, state) {
     }
     const rootPartId = track.rootPartId;
     if (!rootPartId || !roots[rootPartId]) continue;
+    const visible = sampleTimelineVisibility(
+      track.channels.visibility && track.channels.visibility.keys,
+      t,
+    );
+    if (visible !== null && visible !== undefined) visibility[rootPartId] = visible;
     const pose = sampleTimelineChannel(track.channels.pose.keys, t);
     if (pose) {
       for (const id of Object.keys(pose)) {
@@ -436,6 +461,11 @@ export function sampleTimeline(timeline, time, state) {
         parts[id] = { ...(parts[id] || {}), foldStep: pose[id] };
       }
     }
+    const opacityValue = sampleTimelineChannel(
+      track.channels.opacity && track.channels.opacity.keys,
+      t,
+    );
+    if (typeof opacityValue === 'number') opacity[rootPartId] = opacityValue;
     const free = interpolateRootFree(track, t, roots[rootPartId], state);
     if (free) {
       parts[rootPartId] = {
@@ -444,7 +474,14 @@ export function sampleTimeline(timeline, time, state) {
       };
     }
   }
-  return { time: t, duration: normalized.duration, parts, camera };
+  return {
+    time: t,
+    duration: normalized.duration,
+    parts,
+    camera,
+    ...(Object.keys(visibility).length > 0 ? { visibility } : {}),
+    ...(Object.keys(opacity).length > 0 ? { opacity } : {}),
+  };
 }
 
 /** 有根零件时按根生成空的 UI 轨道记录。 */

@@ -242,22 +242,46 @@ export function computePartAlignment(state, partId, face = 'a', direction = [0, 
 }
 
 /**
- * Face-to-face mating: move the FIRST face's assembly tree so its face centre
- * coincides with the second face's centre and its normal is the opposite of
- * the second face's normal. The second assembly tree stays fixed.
+ * Face-to-face alignment: move the FIRST face's assembly tree.
+ *
+ * options.center (default true):
+ *   - true:  the first face centre moves to the second face centre;
+ *   - false: the first face centre is projected onto the second face plane
+ *            (coplanar, preserving its in-plane offset; no lateral snap).
+ * options.normal (default 'opposite'):
+ *   - 'opposite': first face normal becomes the opposite of the second (mate);
+ *   - 'same':     first face normal becomes the same direction as the second.
+ * The second assembly tree always stays fixed.
  */
-export function computeFaceMating(state, first, second) {
+export function computeFaceMating(state, first, second, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const coincideCenters = opts.center !== false;
+  const normalMode = opts.normal === 'same' ? 'same' : 'opposite';
   const a = faceWorldInfo(state, first && first.partId, first && first.face);
   if (!a.ok) return a;
   const b = faceWorldInfo(state, second && second.partId, second && second.face);
   if (!b.ok) return b;
   if (a.rootId === b.rootId) return { ok: false, error: 'same-group' };
-  const targetNormal = neg3(b.normal);
+  const targetNormal = normalMode === 'same' ? b.normal : neg3(b.normal);
   const { angle, rotation } = shortestRotation(a.normal, targetNormal);
   const from = a.center;
   const to = b.center;
+  // 开启面心重合：旋转后平移到目标面心。
+  // 关闭：绕基准面心旋转后，只沿目标面法线移动到目标平面（共面，保留横向偏移）。
+  const planeDistance = dot3(
+    [from[0] - to[0], from[1] - to[1], from[2] - to[2]],
+    b.normal,
+  );
+  const projectedCenter = coincideCenters
+    ? to
+    : [
+        from[0] - planeDistance * b.normal[0],
+        from[1] - planeDistance * b.normal[1],
+        from[2] - planeDistance * b.normal[2],
+      ];
+  const anchor = projectedCenter;
   const worldTransform = matrixMultiply(
-    matrixFromTranslation(to[0], to[1], to[2]),
+    matrixFromTranslation(anchor[0], anchor[1], anchor[2]),
     matrixMultiply(rotation, matrixFromTranslation(-from[0], -from[1], -from[2])),
   );
   const root = state.parts[a.rootId];
@@ -268,11 +292,13 @@ export function computeFaceMating(state, first, second) {
     rootId: a.rootId,
     fixedRootId: b.rootId,
     freeMatrix,
-    normal: a.normal,
     targetNormal,
     angle,
     firstCenter: from,
     secondCenter: to,
+    projectedCenter,
+    center: coincideCenters,
+    normal: normalMode,
     firstFace: a.face,
     secondFace: b.face,
     worldTransform,

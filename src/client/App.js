@@ -16,26 +16,37 @@
  */
 
 import React from 'react';
+import { setMessageLocale } from './messages.js';
 import { avoidanceAxisOffset, isAvoidanceActive } from '../core/fold.js';
 import { applyWorldTransformToRoots, computeFaceMating, computeFaceToGround, computePartAlignment } from '../core/align.js';
 import { collectSubtreeIds, decomposeFreeMatrix } from '../core/timeline.js';
+import { buildStepTimeline, captureStepFrame, captureStepDelta, compactStepAnimation, createStepAnimation, expandStepAnimation, normalizeStepAnimation, stepCardIntervals, stepFramePosesEqual, stepFrameTimes, stepNumberLabels, removeStepGroup, stepStageAtTime } from '../core/steps.js';
 import { DEFAULT_COLORS, DEFAULT_UI_COLORS, bakeWorldOffsetState, deserializeState, foldStepLimit, isFreePart, isPartVisibleInTree, isRootPart, normalizeHexColor, serializeState } from '../core/model.js';
 import { createScene } from './scene.js';
+
+// 固定时间比例：1 秒步骤卡片 = 100px；卡片后的 hold 才是额外空白。
+const STEP_PX_PER_SECOND = 100;
+const STEP_TRACK_LABEL_WIDTH = 238;
+const STEP_ZOOM_MIN = 25;
+const STEP_ZOOM_MAX = 400;
+const STEP_MIN_INSERT_WIDTH = 12;
+const STEP_LAST_INSERT_WIDTH = 100;
 import { createInteract2D } from './interact2d.js';
-import { ChannelIcon, ChevronIcon, KeyframeIcon, KeyframeStepIcon, DrawIcon, CalibrateIcon, MeasureIcon, FitIcon } from './icons.js';
+import { ChannelIcon, ChevronIcon, KeyframeIcon, KeyframeStepIcon, DrawIcon, SelectIcon, AssembleIcon, FollowIcon, CalibrateIcon, MeasureIcon, FitIcon } from './icons.js';
 import { PROJECT_ID_KEY, activateStoredProject, createImportedProject, listStorageProjects } from './storage.js';
 import { exportFdm, importFdm } from './fdm.js';
 import { importTextureAsset, loadTextureAssetMeta, textureAssetObjectUrl } from './texture-assets.js';
 import { buildFaceCompositeUrl } from './texture-composite.js';
 import { fitTextureTransform, imageUVToFace, facePointToImageUV, solveTexturePins, facePointToImagePixel } from '../core/texture.js';
+import { captureInstallGuideFrame, exportInstallGuidePdf, exportInstallGuideVideo, exportInstallGuideZip, INSTALL_GUIDE_VIDEO_FPS, INSTALL_GUIDE_VIDEO_SPEED_MIN, INSTALL_GUIDE_VIDEO_SPEED_MAX, INSTALL_GUIDE_VIDEO_SPEED_STEP, INSTALL_GUIDE_VIDEO_SPEED_DEFAULT, normalizeInstallGuideVideoSpeed, stepPromptLabelAt, supportsInstallGuideMp4, supportsLocalMp4Transcode, transcodeVideoBlobToMp4, INSTALL_GUIDE_VIDEO_COVER_SECONDS } from './install-guide.js';
 
 const h = React.createElement;
 const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.13.0-texture.119';
 const STATIC_STORAGE_NOTICE_KEY = 'paper-fold-designer:static-storage-notice';
 
-function defaultProjectName(date = new Date()) {
+function buildDefaultProjectName(label = '未命名项目', date = new Date()) {
   const pad = (value) => String(value).padStart(2, '0');
-  return `未命名-${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+  return `${label}-${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
 }
 
 // Foldemore / FDM 品牌字标（源文件 foldemore.svg 的内联版本，避免单页版丢失外部资源）。
@@ -78,6 +89,20 @@ function readUiJson(projectId, key) {
   const raw = readUiPref(projectId, key);
   if (!raw) return null;
   try { return JSON.parse(raw); } catch { return null; }
+}
+
+
+const TIMELINE_HEIGHT_DEFAULT = 258;
+const TIMELINE_HEIGHT_MIN = 180;
+const TIMELINE_HEIGHT_MAX = 540;
+function clampTimelineHeight(value) {
+  if (value === null || value === undefined || value === '') return TIMELINE_HEIGHT_DEFAULT;
+  const number = Number(value);
+  if (!Number.isFinite(number)) return TIMELINE_HEIGHT_DEFAULT;
+  return Math.round(Math.min(TIMELINE_HEIGHT_MAX, Math.max(TIMELINE_HEIGHT_MIN, number)));
+}
+function readTimelineHeight(projectId, mode) {
+  return clampTimelineHeight(readUiPref(projectId, `timelineHeight.${mode === 'steps' ? 'steps' : 'animation'}`));
 }
 function activeProjectIdForPrefs() {
   try { return globalThis.sessionStorage?.getItem(PROJECT_ID_KEY) || 'local'; } catch { return 'local'; }
@@ -135,6 +160,112 @@ function textureContentBounds(parts) {
   return { minX, minY, maxX, maxY };
 }
 
+const STEP_MINIMAP_DEFAULT_RECT = { left: 12, top: 52, width: 360, height: 300 };
+const STEP_MINIMAP_HEADER_HEIGHT = 32;
+const STEP_MINIMAP_MIN_WIDTH = 240;
+const STEP_MINIMAP_MIN_HEIGHT = 180;
+const STEP_MINIMAP_GROUP_FILLS = ['#F3E7B5', '#CFE6D6', '#D7DDF4', '#F3D2C8', '#E4D7F0'];
+
+function normalizeStepMinimapRect(raw) {
+  const base = STEP_MINIMAP_DEFAULT_RECT;
+  if (!raw || typeof raw !== 'object') return { ...base };
+  const left = Number(raw.left);
+  const top = Number(raw.top);
+  const width = Number(raw.width);
+  const height = Number(raw.height);
+  return {
+    left: Number.isFinite(left) ? Math.max(0, left) : base.left,
+    top: Number.isFinite(top) ? Math.max(0, top) : base.top,
+    width: Number.isFinite(width) ? Math.max(STEP_MINIMAP_MIN_WIDTH, width) : base.width,
+    height: Number.isFinite(height) ? Math.max(STEP_MINIMAP_MIN_HEIGHT, height) : base.height,
+  };
+}
+
+/** 左侧装配组小地图：使用零件的平面 rings，按根装配组汇总为可点击轮廓。
+ * 注意 rings 是 2D 世界坐标（Y 向上），而 SVG 的 Y 向下；写入 path 前必须翻转 Y，
+ * 否则零件表会相对 2D 图纸上下镜像（若图样左右对称，看起来会像转了 180°）。
+ */
+function buildStepMinimapGeometry(parts, partOrder) {
+  const roots = (Array.isArray(partOrder) ? partOrder : []).filter(
+    (id) => parts && parts[id] && !parts[id].parentId,
+  );
+  const groups = [];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const rootId of roots) {
+    const ids = groupPartIds(parts, rootId);
+    const paths = [];
+    let gMinX = Infinity;
+    let gMinY = Infinity;
+    let gMaxX = -Infinity;
+    let gMaxY = -Infinity;
+    for (const partId of ids) {
+      const part = parts[partId];
+      const rings = part && Array.isArray(part.rings) ? part.rings : [];
+      for (const ring of rings) {
+        if (!Array.isArray(ring) || ring.length < 2) continue;
+        const pts = [];
+        for (const point of ring) {
+          const x = Number(point && point[0]);
+          const y = -Number(point && point[1]);
+          if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+          pts.push([x, y]);
+          if (x < gMinX) gMinX = x;
+          if (x > gMaxX) gMaxX = x;
+          if (y < gMinY) gMinY = y;
+          if (y > gMaxY) gMaxY = y;
+        }
+        if (pts.length < 2) continue;
+        paths.push('M' + pts.map((p) => p[0].toFixed(2) + ' ' + p[1].toFixed(2)).join(' L') + ' Z');
+      }
+    }
+    if (paths.length === 0) continue;
+    minX = Math.min(minX, gMinX);
+    minY = Math.min(minY, gMinY);
+    maxX = Math.max(maxX, gMaxX);
+    maxY = Math.max(maxY, gMaxY);
+    groups.push({ id: rootId, path: paths.join(' '), minX: gMinX, minY: gMinY, maxX: gMaxX, maxY: gMaxY });
+  }
+  const bounds = groups.length > 0 && Number.isFinite(minX) && Number.isFinite(minY)
+    ? { minX, minY, maxX, maxY }
+    : null;
+  return { groups, bounds };
+}
+
+
+/** 检查增量步骤顺序里是否有“该组尚未进入舞台就修改其零件姿态”的步骤。 */
+function firstMissingStepGroup(frames, parts) {
+  const stage = new Set();
+  for (const frame of Array.isArray(frames) ? frames : []) {
+    for (const id of Array.isArray(frame && frame.addRootIds) ? frame.addRootIds : []) stage.add(id);
+    for (const partId of Object.keys(isObject(frame && frame.poses) ? frame.poses : {})) {
+      const rootId = rootPartIdOf(parts || {}, partId);
+      if (!stage.has(rootId)) return rootId;
+    }
+    for (const rootId of Object.keys(isObject(frame && frame.roots) ? frame.roots : {})) {
+      if (!stage.has(rootId)) return rootId;
+    }
+  }
+  return null;
+}
+
+function isObject(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 仅用于检测零件姿态变化（不含舞台/选择等状态）。 */
+function stepPoseOnlySignatureOf(parts, partOrder) {
+  return (Array.isArray(partOrder) ? partOrder : []).map((id) => {
+    const part = parts ? parts[id] : null;
+    if (!part) return '';
+    const matrix = Array.isArray(part.freeMatrix)
+      ? part.freeMatrix.map((value) => Number(value).toFixed(9)).join(',')
+      : 'null';
+    return id + ':' + String(part.foldStep) + ':' + matrix;
+  }).join('|');
+}
 
 const MAX_TREE_DEPTH = 64;
 
@@ -154,6 +285,8 @@ const MODE_LABEL_KEYS = {
   selectPoints: 'tool.selectPoints',
   assignHinge: 'tool.hinge',
   bindParent: 'tool.bind',
+  assemble: 'tool.assemble',
+  followTarget: 'tool.follow',
   fold: 'tool.fold',
   calibrate: 'tool.calibrate',
   measure: 'tool.measure',
@@ -180,9 +313,9 @@ function readFileAsDataUrl(file) {
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string' && reader.result) resolve(reader.result);
-      else reject(new Error('参考图读取失败'));
+      else reject(new Error('reference.readFailed'));
     };
-    reader.onerror = () => reject(reader.error || new Error('参考图读取失败'));
+    reader.onerror = () => reject(reader.error || new Error('reference.readFailed'));
     reader.readAsDataURL(file);
   });
 }
@@ -195,12 +328,12 @@ function readImageSize(dataUrl) {
       const width = Number(image.naturalWidth || image.width);
       const height = Number(image.naturalHeight || image.height);
       if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-        reject(new Error('参考图尺寸无效'));
+        reject(new Error('reference.sizeInvalid'));
         return;
       }
       resolve({ width, height });
     };
-    image.onerror = () => reject(new Error('参考图解码失败'));
+    image.onerror = () => reject(new Error('reference.decodeFailed'));
     image.src = dataUrl;
   });
 }
@@ -214,12 +347,20 @@ function isRasterReferenceFile(file) {
   return name.endsWith('.png') || name.endsWith('.jpg') || name.endsWith('.jpeg');
 }
 
+function isSvgReferenceFile(file) {
+  if (!file) return false;
+  const type = typeof file.type === 'string' ? file.type.toLowerCase() : '';
+  if (type === 'image/svg+xml') return true;
+  const name = typeof file.name === 'string' ? file.name.toLowerCase() : '';
+  return name.endsWith('.svg');
+}
+
 /** Run a store action, surfacing a synchronous failure in the status bar. */
 function runAction(store, fn) {
   try {
     return fn();
   } catch (error) {
-    const message = messageOf(error) || '操作失败';
+    const message = messageOf(error) || translate('error.action');
     try {
       if (store && store.actions && typeof store.actions.setStatus === 'function') {
         store.actions.setStatus(message);
@@ -312,9 +453,13 @@ function ToolButton(props) {
       className,
       onClick: props.onClick,
       disabled: props.disabled === true,
-      title: props.title || props.label,
+      title: props.disableNativeTitle ? undefined : (props.title || props.label),
       'aria-label': props.title || props.label,
       'aria-pressed': active === undefined ? undefined : active === true ? 'true' : 'false',
+      onPointerEnter: props.onPointerEnter,
+      onPointerLeave: props.onPointerLeave,
+      onFocus: props.onFocus,
+      onBlur: props.onBlur,
     },
     props.icon ? props.icon : props.label,
   );
@@ -457,9 +602,238 @@ const VIEWFINDER_RATIOS = [
   { key: '1:1', value: 1 },
   { key: '9:16', value: 9 / 16 },
   { key: '4:3', value: 4 / 3 },
+  { key: 'free', value: null },
 ];
 const VIEWFINDER_DEFAULT_RATIO = '16:9';
 const VIEWFINDER_DEFAULT_SCALE = 80;
+const VIEWFINDER_MIN_SIZE = 40;
+
+const DEFAULT_VIEWFINDER_CONFIG = { visible: false, ratio: VIEWFINDER_DEFAULT_RATIO, rect: null, rectNorm: null };
+
+function normalizeViewfinderConfig(raw) {
+  const saved = raw && typeof raw === 'object' ? raw : {};
+  const rectNorm = saved.rectNorm && typeof saved.rectNorm === 'object'
+    ? saved.rectNorm
+    : null;
+  return {
+    visible: saved.visible === true,
+    ratio: VIEWFINDER_RATIOS.some((item) => item.key === saved.ratio) ? saved.ratio : VIEWFINDER_DEFAULT_RATIO,
+    rect: saved.rect && typeof saved.rect === 'object' ? saved.rect : null,
+    rectNorm,
+  };
+}
+
+/** 3D 逻辑画幅（项目级 UI 偏好）；一旦锁定，页面/侧栏/时间轴变化不再改画布尺寸和相机 aspect。 */
+function normalizeStageFrame(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const width = Number(raw.width);
+  const height = Number(raw.height);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 80 || height < 80) return null;
+  return { width: Math.round(width), height: Math.round(height) };
+}
+function readStageFrame(projectId) {
+  return normalizeStageFrame(readUiJson(projectId, 'stageFrame'));
+}
+
+/** 取景框相对固定 3D 画幅保存一份归一化坐标；像素 rect 仅作为当前渲染缓存。 */
+function viewfinderNormFromRect(rect, frame) {
+  if (!rect || !frame) return null;
+  const left = Number(rect.left);
+  const top = Number(rect.top);
+  const width = Number(rect.width);
+  const height = Number(rect.height);
+  const fw = Number(frame.width);
+  const fh = Number(frame.height);
+  if (![left, top, width, height, fw, fh].every(Number.isFinite) || width <= 0 || height <= 0 || fw <= 0 || fh <= 0) return null;
+  const c01 = (v) => Math.min(1, Math.max(0, v));
+  return {
+    left: c01(left / fw),
+    top: c01(top / fh),
+    width: c01(width / fw),
+    height: c01(height / fh),
+  };
+}
+
+function viewfinderRectFromNorm(norm, frame) {
+  if (!norm || !frame) return null;
+  const left = Number(norm.left);
+  const top = Number(norm.top);
+  const width = Number(norm.width);
+  const height = Number(norm.height);
+  const fw = Number(frame.width);
+  const fh = Number(frame.height);
+  if (![left, top, width, height, fw, fh].every(Number.isFinite) || width <= 0 || height <= 0 || fw <= 0 || fh <= 0) return null;
+  return { left: left * fw, top: top * fh, width: width * fw, height: height * fh };
+}
+
+function readStepPhotos(projectId) {
+  const saved = readUiJson(projectId, 'stepPhotos');
+  if (!Array.isArray(saved)) return [];
+  const out = [];
+  for (const item of saved) {
+    if (!item || typeof item !== 'object') continue;
+    const time = Number(item.time);
+    if (!Number.isFinite(time) || time < 0) continue;
+    out.push({
+      id: typeof item.id === 'string' && item.id ? item.id : 'photo-' + out.length + '-' + Date.now(),
+      time,
+      thumbnail: typeof item.thumbnail === 'string' ? item.thumbnail : '',
+    });
+  }
+  return out;
+}
+
+const CAMERA_FOV_DEFAULT = 50;
+const CAMERA_FOV_MIN = 10;
+const CAMERA_FOV_MAX = 120;
+
+function clampCameraFov(value) {
+  if (value === null || value === undefined || value === '') return CAMERA_FOV_DEFAULT;
+  const number = Number(value);
+  if (!Number.isFinite(number)) return CAMERA_FOV_DEFAULT;
+  return Math.min(CAMERA_FOV_MAX, Math.max(CAMERA_FOV_MIN, Math.round(number)));
+}
+
+function readCameraFov(projectId) {
+  const raw = readUiPref(projectId, 'cameraFov');
+  if (raw === null || raw === '') return CAMERA_FOV_DEFAULT;
+  return clampCameraFov(raw);
+}
+
+function defaultGuideBackground() {
+  return { mode: 'original', color: '#FFFFFF' };
+}
+
+function readGuideBackground(projectId) {
+  const saved = readUiJson(projectId, 'stepGuideBackground');
+  const mode = saved && ['original', 'color', 'transparent'].includes(saved.mode) ? saved.mode : 'original';
+  const color = saved && normalizeEditableHex(saved.color) ? normalizeEditableHex(saved.color) : '#FFFFFF';
+  return { mode, color };
+}
+
+function readStepPromptPosition(projectId) {
+  const saved = readUiJson(projectId, 'stepPrompt');
+  return saved
+    && Number.isFinite(Number(saved.left))
+    && Number.isFinite(Number(saved.top))
+    ? { left: Number(saved.left), top: Number(saved.top) }
+    : null;
+}
+
+function readViewfinderConfig(projectId, workspace) {
+  const saved = readUiJson(projectId, 'viewfinder.' + workspace);
+  if (saved) return normalizeViewfinderConfig(saved);
+  if (workspace === 'animation') {
+    const legacy = readUiJson(projectId, 'viewfinder');
+    if (legacy) return normalizeViewfinderConfig(legacy);
+  }
+  return { ...DEFAULT_VIEWFINDER_CONFIG };
+}
+
+function viewfinderRatioValue(key) {
+  const item = VIEWFINDER_RATIOS.find((entry) => entry.key === key);
+  return item && typeof item.value === 'number' ? item.value : null;
+}
+
+function viewfinderDefaultRect(viewport, ratioKey) {
+  const vw = Math.max(0, Number(viewport && viewport.width) || 0);
+  const vh = Math.max(0, Number(viewport && viewport.height) || 0);
+  const boundsW = Math.max(40, vw - 48);
+  const boundsH = Math.max(40, vh - 48);
+  const ratio = viewfinderRatioValue(ratioKey) || (16 / 9);
+  let baseW;
+  let baseH;
+  if (ratio >= 1) {
+    baseW = Math.min(boundsW, boundsH * ratio);
+    baseH = baseW / ratio;
+  } else {
+    baseH = Math.min(boundsH, boundsW / ratio);
+    baseW = baseH * ratio;
+  }
+  const width = Math.max(1, baseW * (VIEWFINDER_DEFAULT_SCALE / 100));
+  const height = Math.max(1, baseH * (VIEWFINDER_DEFAULT_SCALE / 100));
+  return { left: Math.max(0, (vw - width) / 2), top: Math.max(0, (vh - height) / 2), width, height };
+}
+
+function clampViewfinderRect(rect, viewport, ratioKey) {
+  if (!rect || typeof rect !== 'object') return null;
+  const vw = Math.max(0, Number(viewport && viewport.width) || 0);
+  const vh = Math.max(0, Number(viewport && viewport.height) || 0);
+  let left = Number(rect.left);
+  let top = Number(rect.top);
+  let width = Number(rect.width);
+  let height = Number(rect.height);
+  if (![left, top, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+  const ratio = viewfinderRatioValue(ratioKey);
+  if (ratio) {
+    const scale = Math.min(1, vw / width, vh / height);
+    width *= scale;
+    height = width / ratio;
+  } else {
+    width = Math.min(width, vw);
+    height = Math.min(height, vh);
+  }
+  left = Math.min(Math.max(0, left), Math.max(0, vw - width));
+  top = Math.min(Math.max(0, top), Math.max(0, vh - height));
+  return { left, top, width, height };
+}
+
+function fitViewfinderRectToRatio(rect, viewport, ratioKey) {
+  if (!rect) return null;
+  const ratio = viewfinderRatioValue(ratioKey);
+  if (!ratio) return clampViewfinderRect(rect, viewport, 'free');
+  const vw = Math.max(0, Number(viewport && viewport.width) || 0);
+  const vh = Math.max(0, Number(viewport && viewport.height) || 0);
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  let width = Math.min(rect.width, vw, vh * ratio);
+  width = Math.max(Math.min(VIEWFINDER_MIN_SIZE, vw, vh * ratio), width);
+  const height = width / ratio;
+  return {
+    left: Math.min(Math.max(0, cx - width / 2), Math.max(0, vw - width)),
+    top: Math.min(Math.max(0, cy - height / 2), Math.max(0, vh - height)),
+    width,
+    height,
+  };
+}
+
+function resizeViewfinderRect(start, corner, dx, dy, ratioKey, viewport) {
+  const vw = Math.max(0, Number(viewport && viewport.width) || 0);
+  const vh = Math.max(0, Number(viewport && viewport.height) || 0);
+  const ratio = viewfinderRatioValue(ratioKey);
+  const minW = Math.min(VIEWFINDER_MIN_SIZE, vw);
+  const minH = Math.min(VIEWFINDER_MIN_SIZE, vh);
+  const west = corner.includes('w');
+  const north = corner.includes('n');
+  if (!ratio) {
+    let left = start.left;
+    let top = start.top;
+    let right = start.left + start.width;
+    let bottom = start.top + start.height;
+    if (west) left = Math.min(right - minW, Math.max(0, left + dx));
+    else right = Math.max(left + minW, Math.min(vw, right + dx));
+    if (north) top = Math.min(bottom - minH, Math.max(0, top + dy));
+    else bottom = Math.max(top + minH, Math.min(vh, bottom + dy));
+    return { left, top, width: right - left, height: bottom - top };
+  }
+  const anchorX = west ? start.left + start.width : start.left;
+  const anchorY = north ? start.top + start.height : start.top;
+  const pointerX = (west ? start.left : start.left + start.width) + dx;
+  const pointerY = (north ? start.top : start.top + start.height) + dy;
+  const availW = west ? anchorX : vw - anchorX;
+  const availH = north ? anchorY : vh - anchorY;
+  const maxW = Math.max(1, Math.min(availW, availH * ratio));
+  const minAllowed = Math.min(VIEWFINDER_MIN_SIZE, maxW);
+  const wanted = Math.max(Math.abs(pointerX - anchorX), Math.abs(pointerY - anchorY) * ratio);
+  const width = Math.min(maxW, Math.max(minAllowed, wanted));
+  const height = width / ratio;
+  return {
+    left: west ? anchorX - width : anchorX,
+    top: north ? anchorY - height : anchorY,
+    width,
+    height,
+  };
+}
 const TIMELINE_BLEED = 16;
 const TIMELINE_ZOOM_MIN = 10;
 const TIMELINE_ZOOM_MAX = 5000;
@@ -545,7 +919,7 @@ function hsvToRgb(h, s, v) {
  * Pure UI component; every change is reported through `onChange(hex)` so the
  * store remains the single source of truth.
  */
-function ColorEditor({ face, label, value, onChange, t }) {
+function ColorEditor({ face, label, value, onChange, t, swatchOnly = false, swatchClassName = '', swatchRole, swatchChecked, onActivate, swatchDisabled = false }) {
   const current = normalizeEditableHex(value) || '#000000';
   const [hexText, setHexText] = React.useState(current);
   const [open, setOpen] = React.useState(false);
@@ -716,20 +1090,27 @@ function ColorEditor({ face, label, value, onChange, t }) {
 
   const canEyeDrop = typeof window !== 'undefined' && typeof window.EyeDropper === 'function';
 
+  const swatchButton = h('button', {
+    ref: buttonRef,
+    type: 'button',
+    className: 'pfd-color-swatch' + (swatchClassName ? ' ' + swatchClassName : ''),
+    style: { background: current },
+    onClick: () => {
+      if (typeof onActivate === 'function') onActivate();
+      setOpen((prev) => !prev);
+    },
+    title: t('color.hex') + ': ' + current.toUpperCase(),
+    'aria-label': label,
+    'aria-expanded': open ? 'true' : 'false',
+    role: swatchRole || undefined,
+    'aria-checked': swatchChecked === undefined ? undefined : (swatchChecked ? 'true' : 'false'),
+    disabled: swatchDisabled === true,
+  });
   const row = h(
     'div',
     { className: 'pfd-color-row pfd-color-row--compact', 'data-face': face },
     h('span', { className: 'pfd-color-label' }, label),
-    h('button', {
-      ref: buttonRef,
-      type: 'button',
-      className: 'pfd-color-swatch',
-      style: { background: current },
-      onClick: () => setOpen((prev) => !prev),
-      title: t('color.hex') + ': ' + current.toUpperCase(),
-      'aria-label': label,
-      'aria-expanded': open ? 'true' : 'false',
-    }),
+    swatchButton,
   );
 
   const popover = open
@@ -847,7 +1228,7 @@ function ColorEditor({ face, label, value, onChange, t }) {
       )
     : null;
 
-  return h(React.Fragment, null, row, popover);
+  return h(React.Fragment, null, swatchOnly ? swatchButton : row, popover);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -856,8 +1237,8 @@ function ColorEditor({ face, label, value, onChange, t }) {
 
 /**
  * @param {{ ctx?: any, store: any, t?: (key: string, vars?: any) => string }} deps
- *   `ctx` is accepted for main-slot compatibility; the UI is Chinese-only (V2),
- *   so the host locale is intentionally ignored.
+ *   `ctx` is accepted for main-slot compatibility; `t` may be locale-aware and
+ *   App subscribes to language changes when `t.subscribe` is available.
  * @returns {React.ComponentType}
  */
 function escapeXmlText(value) {
@@ -988,48 +1369,74 @@ const DEFAULT_COLLAPSED_SECTIONS = {
  * One collapsible inspector block: a full-width title button (whole row
  * toggles), an optional right-aligned accessory, and the body.
  */
-function InspectorSection({ id, title, hint, accessory, collapsed, onToggle, children }) {
+function InspectorSection({ id, title, hint, accessory, collapsed, onToggle, children, collapsible = true, className = '' }) {
   const contentId = 'pfd-section-body-' + id;
+  const headChildren = [
+    collapsible ? h(ChevronIcon, { key: 'chevron', size: 11, direction: collapsed ? 'right' : 'down' }) : null,
+    h('span', { key: 'title', className: 'pfd-stack-title' }, title),
+    hint ? h('span', { key: 'hint', className: 'pfd-stack-hint' }, hint) : null,
+  ];
+  const headProps = collapsible
+    ? {
+        type: 'button',
+        className: 'pfd-stack-head',
+        'aria-expanded': collapsed ? 'false' : 'true',
+        'aria-controls': contentId,
+        onClick: onToggle,
+        title,
+      }
+    : { className: 'pfd-stack-head pfd-stack-head--static', title };
   return h(
     'section',
-    { className: 'pfd-stack-section' + (collapsed ? ' pfd-stack-section--collapsed' : ''), 'data-section': id },
+    {
+      className: 'pfd-stack-section' + (collapsed && collapsible ? ' pfd-stack-section--collapsed' : '') + (className ? ' ' + className : ''),
+      'data-section': id,
+    },
     h(
       'div',
       { className: 'pfd-stack-head-row' },
-      h(
-        'button',
-        {
-          type: 'button',
-          className: 'pfd-stack-head',
-          'aria-expanded': collapsed ? 'false' : 'true',
-          'aria-controls': contentId,
-          onClick: onToggle,
-          title,
-        },
-        h(ChevronIcon, { size: 11, direction: collapsed ? 'right' : 'down' }),
-        h('span', { className: 'pfd-stack-title' }, title),
-        hint ? h('span', { className: 'pfd-stack-hint' }, hint) : null,
-      ),
+      h(collapsible ? 'button' : 'div', headProps, ...headChildren),
       accessory ? h('span', { className: 'pfd-stack-accessory' }, accessory) : null,
     ),
-    collapsed
-      ? null
-      : h('div', { className: 'pfd-stack-body', id: contentId }, children),
+    collapsed && collapsible ? null : h('div', { className: 'pfd-stack-body', id: contentId }, children),
+  );
+}
+
+function DialogHeader({ title, onClose, closeLabel, titleClass = 'pfd-calibration-title', disabled = false }) {
+  return h(
+    'div',
+    { className: 'pfd-dialog-head' },
+    h('div', { className: titleClass }, title),
+    h(
+      'button',
+      {
+        type: 'button',
+        className: 'pfd-projects-close pfd-dialog-close',
+        title: closeLabel || 'Close',
+        'aria-label': closeLabel || 'Close',
+        disabled: disabled === true,
+        onClick: onClose,
+      },
+      '×',
+    ),
   );
 }
 
 /** Standard switch: one geometry everywhere (settings, multi-select, timeline). */
-function Switch({ checked, onChange, label, title, hint, className, disabled = false }) {
+function Switch({ checked, onChange, label, title, hint, className, disabled = false, ariaLabel }) {
   return h(
     'label',
-    { className: 'pfd-switch' + (className ? ' ' + className : ''), title: title || label },
+    {
+      className: 'pfd-switch' + (disabled === true ? ' pfd-switch--disabled' : '') + (className ? ' ' + className : ''),
+      title: title || label || ariaLabel,
+    },
     h('input', {
       type: 'checkbox',
       role: 'switch',
       checked: checked === true,
       disabled: disabled === true,
       onChange: (event) => onChange(event.target.checked),
-      'aria-label': label,
+      'aria-label': ariaLabel || label,
     }),
     h('span', { className: 'pfd-switch-track', 'aria-hidden': 'true' },
       h('span', { className: 'pfd-switch-thumb' })),
@@ -1060,21 +1467,28 @@ function FaceToggle({ face, onChange, t }) {
   return h('span', { className: 'pfd-segmented', role: 'group', 'aria-label': t('faceBadge.toggle') }, item('a', 'A'), item('b', 'B'));
 }
 
-function formatProjectWhen(project) {
+function formatProjectWhen(project, locale = 'zh') {
   const raw = project && (project.lastOpenedAt || project.updatedAt);
   const time = raw ? Date.parse(raw) : NaN;
   if (!Number.isFinite(time)) return '';
   const diff = Date.now() - time;
-  if (diff < 60 * 1000) return '刚刚';
-  if (diff < 60 * 60 * 1000) return Math.floor(diff / (60 * 1000)) + ' 分钟前';
-  if (diff < 24 * 60 * 60 * 1000) return Math.floor(diff / (60 * 60 * 1000)) + ' 小时前';
-  if (diff < 7 * 24 * 60 * 60 * 1000) return Math.floor(diff / (24 * 60 * 60 * 1000)) + ' 天前';
-  return new Date(time).toLocaleDateString('zh-CN');
+  const tag = locale === 'en' ? 'en' : 'zh-CN';
+  try {
+    const rtf = new Intl.RelativeTimeFormat(tag, { numeric: 'auto' });
+    if (diff < 60 * 1000) return rtf.format(0, 'second');
+    if (diff < 60 * 60 * 1000) return rtf.format(-Math.floor(diff / (60 * 1000)), 'minute');
+    if (diff < 24 * 60 * 60 * 1000) return rtf.format(-Math.floor(diff / (60 * 60 * 1000)), 'hour');
+    if (diff < 7 * 24 * 60 * 60 * 1000) return rtf.format(-Math.floor(diff / (24 * 60 * 60 * 1000)), 'day');
+  } catch {
+    /* Intl 不可用时退回日期 */
+  }
+  return new Date(time).toLocaleDateString(tag);
 }
 
 export function createApp({ ctx, store, t, storageMode = null, initialProjectId = null, initialProjectName = null } = {}) {
 
   const translate = typeof t === 'function' ? t : (key) => key;
+  const defaultProjectName = () => buildDefaultProjectName(translate('project.untitled'));
   const storageKind =
     storageMode ||
     (store && store.actions && typeof store.actions.getStorageKind === 'function'
@@ -1090,7 +1504,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         h(
           'div',
           { className: 'pfd-overlay pfd-overlay--error', style: { position: 'relative', flex: '1 1 auto' } },
-          '状态存储不可用',
+          translate('status.storageUnavailable'),
         ),
       );
     StoreUnavailable.displayName = 'PaperFoldStoreUnavailable';
@@ -1101,6 +1515,38 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const [state, setState] = React.useState(() => safeCall(() => store.get(), null) || {});
     const [sceneError, setSceneError] = React.useState('');
     const [bindToast, setBindToast] = React.useState('');
+    const [, setLocaleVersion] = React.useState(0);
+    const [railTooltip, setRailTooltip] = React.useState(null);
+    const locale = t && typeof t.locale === 'function' ? t.locale() : 'zh';
+
+    React.useEffect(() => {
+      if (!t || typeof t.subscribe !== 'function') return undefined;
+      return t.subscribe(() => setLocaleVersion((version) => version + 1));
+    }, [t]);
+
+    React.useEffect(() => {
+      if (!railTooltip) return undefined;
+      const hide = () => setRailTooltip(null);
+      const onKeyDown = (event) => {
+        if (event.key === 'Escape') hide();
+      };
+      window.addEventListener('pointerdown', hide, true);
+      window.addEventListener('scroll', hide, true);
+      window.addEventListener('keydown', onKeyDown);
+      return () => {
+        window.removeEventListener('pointerdown', hide, true);
+        window.removeEventListener('scroll', hide, true);
+        window.removeEventListener('keydown', onKeyDown);
+      };
+    }, [railTooltip]);
+
+    React.useEffect(() => {
+      setMessageLocale(locale);
+      if (typeof document !== 'undefined') {
+        document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
+        document.title = translate('app.title');
+      }
+    }, [locale, translate]);
     const bindToastTimerRef = React.useRef(null);
     const [collapsedTreeIds, setCollapsedTreeIds] = React.useState(() => new Set());
     const [backend, setBackend] = React.useState('');
@@ -1126,6 +1572,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const [calibrationTarget, setCalibrationTarget] = React.useState('model');
     const [calibrationUnit, setCalibrationUnit] = React.useState('cm');
     const [calibrationError, setCalibrationError] = React.useState('');
+    const [referenceImportOpen, setReferenceImportOpen] = React.useState(false);
+    const [referenceImportFile, setReferenceImportFile] = React.useState(null);
+    const [referenceImportBusy, setReferenceImportBusy] = React.useState(false);
+    const [referenceImportError, setReferenceImportError] = React.useState('');
+    const [referenceImportAuto, setReferenceImportAuto] = React.useState(true);
+    const [referenceImportClear, setReferenceImportClear] = React.useState(true);
+    const [referenceImportPrecision, setReferenceImportPrecision] = React.useState('32');
     const [aboutOpen, setAboutOpen] = React.useState(false);
     const [activeSnapshotId, setActiveSnapshotId] = React.useState(null);
     const [snapshotAnimating, setSnapshotAnimating] = React.useState(false);
@@ -1145,10 +1598,14 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const [worldCenterMode, setWorldCenterMode] = React.useState(false);
     const [alignFirstFace, setAlignFirstFace] = React.useState(null);
     const [alignSecondFace, setAlignSecondFace] = React.useState(null);
+    const [alignCenter, setAlignCenter] = React.useState(true);
+    const [alignNormalMode, setAlignNormalMode] = React.useState('opposite');
     const [alignAnimating, setAlignAnimating] = React.useState(false);
     const alignAnimatingRef = React.useRef(false);
     const alignFirstFaceRef = React.useRef(null);
     const alignFacePickRef = React.useRef(null);
+    const alignSessionRef = React.useRef(null);
+    const alignTokenRef = React.useRef(0);
     const [fileMenuPos, setFileMenuPos] = React.useState({ left: 0, top: 0 });
     const [fdmBusy, setFdmBusy] = React.useState(null);
     const [storageNoticeOpen, setStorageNoticeOpen] = React.useState(() => {
@@ -1213,7 +1670,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     });
     const [projectName, setProjectName] = React.useState(() => {
       if (initialProjectName) return initialProjectName;
-      try { return store.actions.getProjectName?.() || '未命名项目'; } catch { return '未命名项目'; }
+      try { return store.actions.getProjectName?.() || translate('project.untitled'); } catch { return translate('project.untitled'); }
     });
     const [projectNameEditing, setProjectNameEditing] = React.useState(false);
     const [projectNameDraft, setProjectNameDraft] = React.useState('');
@@ -1223,8 +1680,46 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const [timelineCollapsed, setTimelineCollapsed] = React.useState(false);
     const [timelineTime, setTimelineTime] = React.useState(0);
     const [timelinePlaying, setTimelinePlaying] = React.useState(false);
+    const [stepSelectedFrameId, setStepSelectedFrameId] = React.useState(null);
+    const [stepStageIds, setStepStageIds] = React.useState([]);
+    const [stepTime, setStepTime] = React.useState(0);
+    const [stepPlaying, setStepPlaying] = React.useState(false);
+    const [stepCardDrag, setStepCardDrag] = React.useState(null);
+    const [stepTrackWidth, setStepTrackWidth] = React.useState(0);
+    const [stepSelectedCameraKeyId, setStepSelectedCameraKeyId] = React.useState(null);
+    const [stepCameraDrag, setStepCameraDrag] = React.useState(null);
+    const [stepClearConfirmOpen, setStepClearConfirmOpen] = React.useState(false);
+    const [installGuideOpen, setInstallGuideOpen] = React.useState(false);
+    const [installGuideMode, setInstallGuideMode] = React.useState('zip');
+    const [installGuideSource, setInstallGuideSource] = React.useState('auto');
+    const [installGuideVideoFormat, setInstallGuideVideoFormat] = React.useState('mp4');
+    const [installGuideVideoSpeed, setInstallGuideVideoSpeed] = React.useState(INSTALL_GUIDE_VIDEO_SPEED_DEFAULT);
+    const [installGuideCoverEnabled, setInstallGuideCoverEnabled] = React.useState(false);
+    const [installGuideCoverTime, setInstallGuideCoverTime] = React.useState(0);
+    const [installGuideCoverPreview, setInstallGuideCoverPreview] = React.useState(null);
+    const [installGuideCoverPreviewBusy, setInstallGuideCoverPreviewBusy] = React.useState(false);
+    const [installGuideMp4Supported, setInstallGuideMp4Supported] = React.useState(null);
+    const [installGuideLocalMp4Supported, setInstallGuideLocalMp4Supported] = React.useState(null);
+    const [installGuideBackground, setInstallGuideBackground] = React.useState(() => readGuideBackground(activeProjectIdForPrefs()));
+    const [installGuideBusy, setInstallGuideBusy] = React.useState(false);
+    const [installGuideProgress, setInstallGuideProgress] = React.useState(null);
+    const [stepRemoveGroupConfirm, setStepRemoveGroupConfirm] = React.useState(null);
+    const [stepPosePrompt, setStepPosePrompt] = React.useState(null);
+    const [stepRangeSelectedIds, setStepRangeSelectedIds] = React.useState([]);
+    const [stepMarquee, setStepMarquee] = React.useState(null);
+    const [stepMoveWarning, setStepMoveWarning] = React.useState(null);
+    const [stepTimelineZoom, setStepTimelineZoom] = React.useState(100);
+    const [stepMinimapRect, setStepMinimapRect] = React.useState(() => normalizeStepMinimapRect(readUiJson(activeProjectIdForPrefs(), 'stepMinimap')));
+    const [stepMinimapCollapsed, setStepMinimapCollapsed] = React.useState(() => {
+      const saved = readUiJson(activeProjectIdForPrefs(), 'stepMinimap');
+      return !!(saved && saved.collapsed);
+    });
+    const [stepMinimapView, setStepMinimapView] = React.useState({ zoom: 1, x: 0, y: 0 });
     const [timelineZoom, setTimelineZoom] = React.useState(100);
-    const [timelineHeight, setTimelineHeight] = React.useState(258);
+    const [timelineHeights, setTimelineHeights] = React.useState(() => ({
+      animation: readTimelineHeight(activeProjectIdForPrefs(), 'animation'),
+      steps: readTimelineHeight(activeProjectIdForPrefs(), 'steps'),
+    }));
     const [timelineSnap, setTimelineSnap] = React.useState(true);
     const [timelineLoop, setTimelineLoop] = React.useState(false);
     // 3D 变换局部参考系：临时模式，不写入项目；null = 世界参考系
@@ -1237,6 +1732,8 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     }));
     const [timelineCoverHeight, setTimelineCoverHeight] = React.useState(0);
     const [cameraRevision, setCameraRevision] = React.useState(0);
+    const [cameraFov, setCameraFov] = React.useState(() => readCameraFov(activeProjectIdForPrefs()));
+    const [cameraTuningOpen, setCameraTuningOpen] = React.useState(false);
     const [timelineLaneWidth, setTimelineLaneWidth] = React.useState(0);
     const [timelineSelectedKey, setTimelineSelectedKey] = React.useState(null);
     const [timelineActiveTrackId, setTimelineActiveTrackId] = React.useState(null);
@@ -1246,10 +1743,42 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const [timelineRange, setTimelineRange] = React.useState(null);
     const [timelineRangeKeys, setTimelineRangeKeys] = React.useState([]);
     const [includeCameraPose, setIncludeCameraPose] = React.useState(false);
-    const [viewfinderOn, setViewfinderOn] = React.useState(false);
-    const [viewfinderRatio, setViewfinderRatio] = React.useState(VIEWFINDER_DEFAULT_RATIO);
-    const [viewfinderScale, setViewfinderScale] = React.useState(VIEWFINDER_DEFAULT_SCALE);
+    const [viewfinderSettingsOpen, setViewfinderSettingsOpen] = React.useState(false);
+    const [viewfinderConfigs, setViewfinderConfigs] = React.useState(() => {
+      const projectId = activeProjectIdForPrefs();
+      return {
+        animation: readViewfinderConfig(projectId, 'animation'),
+        steps: readViewfinderConfig(projectId, 'steps'),
+      };
+    });
+    const [stageFrame, setStageFrame] = React.useState(() => readStageFrame(activeProjectIdForPrefs()));
+    const [stepPromptPosition, setStepPromptPosition] = React.useState(() => readStepPromptPosition(activeProjectIdForPrefs()));
+    const [stepPhotos, setStepPhotos] = React.useState(() => readStepPhotos(activeProjectIdForPrefs()));
+    const [stepPhotoBusy, setStepPhotoBusy] = React.useState(false);
+    const [stepPhotoPreview, setStepPhotoPreview] = React.useState(null);
+    const [stepPhotoClearConfirm, setStepPhotoClearConfirm] = React.useState(false);
+    const [stepPhotoSectionCollapsed, setStepPhotoSectionCollapsed] = React.useState(() => readUiPref(activeProjectIdForPrefs(), 'stepPhotoSectionCollapsed') === '1');
+    const [stepPhotoDragIndex, setStepPhotoDragIndex] = React.useState(null);
+    const [stepPhotoDropIndex, setStepPhotoDropIndex] = React.useState(null);
     const [viewfinderViewport, setViewfinderViewport] = React.useState({ width: 0, height: 0 });
+    const viewfinderWorkspace = state && state.workspace === 'steps' ? 'steps' : 'animation';
+    const viewfinderConfig = viewfinderConfigs[viewfinderWorkspace] || DEFAULT_VIEWFINDER_CONFIG;
+    const viewfinderVisible = viewfinderConfig.visible;
+    const viewfinderRatio = viewfinderConfig.ratio;
+    const normalizedViewfinderRect = stageFrame && viewfinderConfig.rectNorm
+      ? viewfinderRectFromNorm(viewfinderConfig.rectNorm, stageFrame)
+      : null;
+    const viewfinderRect = normalizedViewfinderRect || viewfinderConfig.rect;
+
+    const updateViewfinderConfig = (updater) => {
+      setViewfinderConfigs((previous) => {
+        const current = previous[viewfinderWorkspace] || { ...DEFAULT_VIEWFINDER_CONFIG };
+        const next = typeof updater === 'function' ? updater(current) : { ...current, ...updater };
+        const normalized = normalizeViewfinderConfig(next);
+        if (stageFrame && normalized.rect) normalized.rectNorm = viewfinderNormFromRect(normalized.rect, stageFrame);
+        return { ...previous, [viewfinderWorkspace]: normalized };
+      });
+    };
     const snapshotPlaybackRef = React.useRef(0);
     const timelineLaneRef = React.useRef(null);
     const timelineOverlayRef = React.useRef(null);
@@ -1257,10 +1786,38 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const timelinePlaybackRef = React.useRef(null);
     const timelineLoopRef = React.useRef(false);
     const timelineTimeRef = React.useRef(0);
+    const stepPlaybackRef = React.useRef(null);
+    const stepTimeRef = React.useRef(0);
+    const stepStageRef = React.useRef([]);
+    const stepCardDragRef = React.useRef(null);
+    const stepScrollRef = React.useRef(null);
+    const stepTrackRef = React.useRef(null);
+    const stepScrubRef = React.useRef(null);
+    const stepCameraDragRef = React.useRef(null);
     const timelineScrubRef = React.useRef(null);
     const timelineKeyDragRef = React.useRef(null);
     const timelineGroupDragRef = React.useRef(null);
     const timelineRangeRef = React.useRef(null);
+    const stepPoseSignatureRef = React.useRef(null);
+    const stepPosePointerDownRef = React.useRef(false);
+    const stepPosePendingPromptRef = React.useRef(null);
+    const stepMinimapPanRef = React.useRef(null);
+    const stepMinimapMoveRef = React.useRef(null);
+    const stepMinimapResizeRef = React.useRef(null);
+    const stepMarqueeRef = React.useRef(null);
+    const stepScrubPreviewRafRef = React.useRef(0);
+    const stepScrubPreviewTimeRef = React.useRef(null);
+    const stepScrubReleaseRefreshRef = React.useRef(0);
+    const viewfinderDragRef = React.useRef(null);
+    const stepPromptElRef = React.useRef(null);
+    const stepPromptDragRef = React.useRef(null);
+    const stepPhotoDragRef = React.useRef(null);
+    const stepPhotoDropRef = React.useRef(null);
+    const stepPhotoIdRef = React.useRef(0);
+    const installGuideCoverPreviewSeqRef = React.useRef(0);
+    const installGuideCoverPreviewPromiseRef = React.useRef(null);
+    const installGuideCoverPreviewTimerRef = React.useRef(null);
+    const installGuideAbortRef = React.useRef(null);
     const workspaceCamerasRef = React.useRef({ free: null, animation: null });
     const fileMenuRef = React.useRef(null);
     const fdmInputRef = React.useRef(null);
@@ -1307,6 +1864,11 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           onPick: (pick) => {
             const partId = pick && typeof pick.partId === 'string' ? pick.partId : null;
             const snapshot = store.get() || {};
+            if (snapshot.mode === 'assemble') {
+              runAction(store, () => store.actions.assembleClick(partId));
+              setPanel('parts');
+              return;
+            }
             if (snapshot.mode === 'bindParent') {
               // 3D 绑定：空白取消；合法候选直接完成绑定
               if (!partId) {
@@ -1392,6 +1954,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           const initial = store.get() || {};
           syncedView = initial.view === '3d' ? '3d' : '2d';
           scene.setView(syncedView);
+          if (typeof scene.setBackdropColor === 'function') scene.setBackdropColor(stepCanvasBackground());
           scene.sync(initial);
         } catch (error) {
           reportSceneError(error);
@@ -1485,6 +2048,25 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
 
 
 
+    const handleCameraFovChange = (value) => {
+      const next = clampCameraFov(value);
+      const scene = sceneRef.current;
+      if (scene && typeof scene.setCameraFov === 'function') {
+        try { scene.setCameraFov(next); } catch { /* 忽略 */ }
+      }
+      setCameraFov(next);
+      writeUiPref(currentProjectId, 'cameraFov', String(next));
+    };
+
+    const handleOpenCameraTuning = () => {
+      if (view !== '3d') return;
+      if (stepPlaying) stopStepPlayback(true);
+      if (timelinePlaying) stopTimelinePlayback(true);
+      try { sceneRef.current?.cancelSnapshotAnimation?.(); } catch { /* 忽略 */ }
+      setGlobalMenuOpen(false);
+      setCameraTuningOpen(true);
+    };
+
     /* ---- 项目级 UI 偏好：贴图模式 / A-B 面 / 装配镜头 ---- */
     React.useEffect(() => {
       const id = currentProjectId || 'local';
@@ -1495,7 +2077,23 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       setDrawSnap(readUiPref(id, 'drawSnap') !== '0');
       const savedWidth = Number(readUiPref(id, 'rightWidth'));
       setRightPanelWidth(Number.isFinite(savedWidth) && savedWidth >= 220 && savedWidth <= 460 ? savedWidth : 264);
+      setTimelineHeights({
+        animation: readTimelineHeight(id, 'animation'),
+        steps: readTimelineHeight(id, 'steps'),
+      });
+      setStageFrame(readStageFrame(id));
     }, [currentProjectId]);
+
+    React.useEffect(() => {
+      setCameraFov(readCameraFov(currentProjectId));
+      setCameraTuningOpen(false);
+    }, [currentProjectId]);
+
+    React.useEffect(() => {
+      const scene = sceneRef.current;
+      if (!scene || typeof scene.setCameraFov !== 'function') return;
+      try { scene.setCameraFov(cameraFov); } catch { /* 忽略 */ }
+    }, [cameraFov]);
     React.useEffect(() => {
       writeUiPref(currentProjectId, 'rightWidth', String(Math.round(rightPanelWidth)));
     }, [rightPanelWidth, currentProjectId]);
@@ -1524,7 +2122,11 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     /* ---- snapshot derivation (read-only) ---- */
     // 取景框只是覆盖在画布上的 UI 辅助线，不参与 3D 相机/导出。
     React.useEffect(() => {
-      if (!viewfinderOn) return undefined;
+      if (!viewfinderSettingsOpen && !viewfinderVisible) return undefined;
+      if (stageFrame) {
+        setViewfinderViewport({ width: stageFrame.width, height: stageFrame.height });
+        return undefined;
+      }
       const el = containerRef.current;
       if (!el) return undefined;
       const measure = () => {
@@ -1542,7 +2144,63 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         if (observer) observer.disconnect();
         window.removeEventListener('resize', measure);
       };
-    }, [viewfinderOn]);
+    }, [viewfinderSettingsOpen, viewfinderVisible, stageFrame]);
+
+    React.useEffect(() => {
+      if (!viewfinderSettingsOpen && !viewfinderVisible) return;
+      if (!(viewfinderViewport.width > 0 && viewfinderViewport.height > 0)) return;
+      updateViewfinderConfig((previous) => {
+        const baseRect = previous.rectNorm && stageFrame
+          ? viewfinderRectFromNorm(previous.rectNorm, viewfinderViewport)
+          : previous.rect;
+        const rect = baseRect || viewfinderDefaultRect(viewfinderViewport, viewfinderRatio);
+        const next = clampViewfinderRect(rect, viewfinderViewport, viewfinderRatio);
+        if (!next) return previous;
+        if (previous.rect
+          && Math.abs(previous.rect.left - next.left) < 1e-6
+          && Math.abs(previous.rect.top - next.top) < 1e-6
+          && Math.abs(previous.rect.width - next.width) < 1e-6
+          && Math.abs(previous.rect.height - next.height) < 1e-6) return previous;
+        return { ...previous, rect: next };
+      });
+    }, [viewfinderSettingsOpen, viewfinderVisible, viewfinderViewport.width, viewfinderViewport.height, viewfinderRatio, viewfinderWorkspace]);
+
+    React.useEffect(() => {
+      setViewfinderConfigs({
+        animation: readViewfinderConfig(currentProjectId, 'animation'),
+        steps: readViewfinderConfig(currentProjectId, 'steps'),
+      });
+      setStepPromptPosition(readStepPromptPosition(currentProjectId));
+      setStepPhotos(readStepPhotos(currentProjectId));
+      setInstallGuideBackground(readGuideBackground(currentProjectId));
+      setStepPhotoSectionCollapsed(readUiPref(currentProjectId, 'stepPhotoSectionCollapsed') === '1');
+      setStepPhotoDragIndex(null);
+      setStepPhotoDropIndex(null);
+      setStepPhotoPreview(null);
+      setStepPhotoClearConfirm(false);
+      setViewfinderSettingsOpen(false);
+    }, [currentProjectId]);
+
+    React.useEffect(() => {
+      writeUiPref(currentProjectId, 'viewfinder.animation', JSON.stringify(viewfinderConfigs.animation));
+      writeUiPref(currentProjectId, 'viewfinder.steps', JSON.stringify(viewfinderConfigs.steps));
+    }, [currentProjectId, viewfinderConfigs]);
+
+    React.useEffect(() => {
+      writeUiPref(currentProjectId, 'stepPrompt', JSON.stringify(stepPromptPosition));
+    }, [currentProjectId, stepPromptPosition]);
+
+    React.useEffect(() => {
+      writeUiPref(currentProjectId, 'stepPhotos', JSON.stringify(stepPhotos));
+    }, [currentProjectId, stepPhotos]);
+
+    React.useEffect(() => {
+      writeUiPref(currentProjectId, 'stepGuideBackground', JSON.stringify(installGuideBackground));
+    }, [currentProjectId, installGuideBackground]);
+
+    React.useEffect(() => {
+      writeUiPref(currentProjectId, 'stepPhotoSectionCollapsed', stepPhotoSectionCollapsed ? '1' : '0');
+    }, [currentProjectId, stepPhotoSectionCollapsed]);
 
     const snapshot = state || {};
     const toast = snapshot.toast || '';
@@ -1580,32 +2238,43 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     // V2 display state (store normalises these; fallbacks keep the UI robust
     // against older snapshots without the new fields).
     const showGrid = snapshot.showGrid !== false;
+    const gridStep = Number.isFinite(Number(snapshot.gridStep)) && Number(snapshot.gridStep) > 0
+      ? Number(snapshot.gridStep)
+      : 10;
+    const gridSnap = snapshot.gridSnap !== false;
     const showGuides = snapshot.showGuides !== false;
     const viewfinderRatioInfo =
       VIEWFINDER_RATIOS.find((item) => item.key === viewfinderRatio) || VIEWFINDER_RATIOS[0];
-    const viewfinderScaleValue = Math.min(100, Math.max(30, Number(viewfinderScale) || VIEWFINDER_DEFAULT_SCALE));
-    const viewfinderScalePct = Math.round(viewfinderScaleValue * 10) / 10;
-    const viewfinderScaleLabel =
-      Number.isInteger(viewfinderScalePct) ? viewfinderScalePct + '%' : viewfinderScalePct.toFixed(1) + '%';
-    let viewfinderFrameW = 0;
-    let viewfinderFrameH = 0;
-    if (viewfinderOn && viewfinderViewport.width > 0 && viewfinderViewport.height > 0) {
-      const boundsW = Math.max(40, viewfinderViewport.width - 48);
-      const boundsH = Math.max(40, viewfinderViewport.height - 48);
-      const ratio = viewfinderRatioInfo.value;
-      let baseW;
-      let baseH;
-      if (ratio >= 1) {
-        baseW = Math.min(boundsW, boundsH * ratio);
-        baseH = baseW / ratio;
-      } else {
-        baseH = Math.min(boundsH, boundsW / ratio);
-        baseW = baseH * ratio;
+    const viewfinderFrameW = viewfinderRect ? Math.max(0, Number(viewfinderRect.width) || 0) : 0;
+    const viewfinderFrameH = viewfinderRect ? Math.max(0, Number(viewfinderRect.height) || 0) : 0;
+
+    React.useEffect(() => {
+      if (!installGuideOpen || installGuideMode !== 'video') return undefined;
+      let cancelled = false;
+      const width = Math.max(2, Math.round(viewfinderFrameW || 1280));
+      const height = Math.max(2, Math.round(viewfinderFrameH || 720));
+      setInstallGuideMp4Supported(null);
+      Promise.resolve(supportsInstallGuideMp4(width, height, INSTALL_GUIDE_VIDEO_FPS))
+        .then((supported) => { if (!cancelled) setInstallGuideMp4Supported(supported === true); })
+        .catch(() => { if (!cancelled) setInstallGuideMp4Supported(false); });
+      return () => { cancelled = true; };
+    }, [installGuideOpen, installGuideMode, viewfinderFrameW, viewfinderFrameH]);
+
+    React.useEffect(() => {
+      if (!installGuideOpen || installGuideMode !== 'video') return undefined;
+      let cancelled = false;
+      setInstallGuideLocalMp4Supported(null);
+      Promise.resolve(supportsLocalMp4Transcode())
+        .then((supported) => { if (!cancelled) setInstallGuideLocalMp4Supported(supported === true); })
+        .catch(() => { if (!cancelled) setInstallGuideLocalMp4Supported(false); });
+      return () => { cancelled = true; };
+    }, [installGuideOpen, installGuideMode]);
+
+    React.useEffect(() => {
+      if (installGuideOpen && installGuideMode === 'video' && installGuideMp4Supported === false && installGuideLocalMp4Supported === false && installGuideVideoFormat === 'mp4') {
+        setInstallGuideVideoFormat('webm');
       }
-      const scale = viewfinderScaleValue / 100;
-      viewfinderFrameW = Math.max(1, baseW * scale);
-      viewfinderFrameH = Math.max(1, baseH * scale);
-    }
+    }, [installGuideOpen, installGuideMode, installGuideMp4Supported, installGuideLocalMp4Supported, installGuideVideoFormat]);
     const rawCurveSegments = Number(snapshot.svgCurveSegments);
     const svgCurveSegments = Number.isFinite(rawCurveSegments)
       ? Math.min(128, Math.max(8, Math.round(rawCurveSegments)))
@@ -1638,6 +2307,42 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const avoidedCount = Object.keys(avoidedParts).length;
 
     const view = snapshot.view === '3d' ? '3d' : '2d';
+
+    // 3D 逻辑画幅只在项目没有记录时用当前实际画布建立一次；之后页面/窗口/侧栏变化都不再改它。
+    React.useEffect(() => {
+      if (view !== '3d' || stageFrame) return undefined;
+      const el = containerRef.current;
+      if (!el) return undefined;
+      const prefId = currentProjectId || activeProjectIdForPrefs();
+      let cancelled = false;
+      let raf = 0;
+      let tries = 0;
+      const capture = () => {
+        if (cancelled) return;
+        const rect = el.getBoundingClientRect();
+        const width = Math.round(rect.width);
+        const height = Math.round(rect.height);
+        if (width >= 80 && height >= 80) {
+          const next = { width, height };
+          setStageFrame(next);
+          writeUiPref(prefId, 'stageFrame', JSON.stringify(next));
+        } else if (tries++ < 40) {
+          raf = requestAnimationFrame(capture);
+        }
+      };
+      raf = requestAnimationFrame(capture);
+      return () => { cancelled = true; if (raf) cancelAnimationFrame(raf); };
+    }, [view, stageFrame, currentProjectId]);
+
+    // 旧像素取景框：固定画幅建立后补一份归一化记录，页面变化时保持与镜头画幅的相对位置。
+    React.useEffect(() => {
+      if (!stageFrame) return;
+      updateViewfinderConfig((previous) => previous);
+    }, [stageFrame, viewfinderWorkspace]);
+
+    React.useEffect(() => {
+      if (cameraTuningOpen && (view !== '3d' || globalMenuOpen)) setCameraTuningOpen(false);
+    }, [cameraTuningOpen, view, globalMenuOpen]);
 
     React.useEffect(() => {
       if (view !== '3d') return undefined;
@@ -1693,13 +2398,26 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     }, [view, currentProjectId]);
 
     const workspace =
-      snapshot.workspace === 'animation'
-        ? 'animation'
+      snapshot.workspace === 'animation' || snapshot.workspace === 'steps'
+        ? snapshot.workspace
         : snapshot.workspace === 'free' || snapshot.workspace === 'assembly'
           ? 'free'
           : 'drawing';
     const isAnimationMode = workspace === 'animation';
+    const isStepsMode = workspace === 'steps';
     const isFreeMode = workspace === 'free';
+    const activeTimelineHeightKey = isStepsMode ? 'steps' : 'animation';
+    const timelineHeight = timelineHeights[activeTimelineHeightKey];
+    const setTimelineHeight = React.useCallback((value) => {
+      const mode = isStepsMode ? 'steps' : 'animation';
+      setTimelineHeights((previous) => {
+        const raw = typeof value === 'function' ? value(previous[mode]) : value;
+        const next = clampTimelineHeight(raw);
+        if (next === previous[mode]) return previous;
+        writeUiPref(currentProjectId, `timelineHeight.${mode}`, String(next));
+        return { ...previous, [mode]: next };
+      });
+    }, [isStepsMode, currentProjectId]);
     const mode = typeof snapshot.mode === 'string' ? snapshot.mode : 'select';
 
     /* ---- inspector sections: focus + collapse (per workspace:view) ---- */
@@ -1768,7 +2486,135 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const timelineDuration = Number.isFinite(rawTimelineDuration)
       ? Math.min(3600, Math.max(0.1, rawTimelineDuration))
       : 5;
+    const stepAnimationRaw = snapshot.stepAnimation && typeof snapshot.stepAnimation === 'object'
+      ? snapshot.stepAnimation
+      : createStepAnimation();
+    const stepAnimation = normalizeStepAnimation(stepAnimationRaw, snapshot);
+    const stepTiming = stepFrameTimes(stepAnimation);
+    const stepTimeline = buildStepTimeline(stepAnimation, snapshot);
+    const stepTotalDuration = Math.max(0.1, stepTiming.total);
+    const stepSelectedFrameIndex = stepAnimation.frames.findIndex((frame) => frame.id === stepSelectedFrameId);
+    const stepSelectedFrame = stepSelectedFrameIndex >= 0 ? stepAnimation.frames[stepSelectedFrameIndex] : null;
+    const stepCurrentTime = Math.min(stepTotalDuration, Math.max(0, Number(stepTime) || 0));
+    const stepCardLabels = stepNumberLabels(stepAnimation);
+    const installGuideCoverTimeValue = Math.min(stepTotalDuration, Math.max(0, Number(installGuideCoverTime) || 0));
+    const installGuideCoverOutputTime = INSTALL_GUIDE_VIDEO_COVER_SECONDS
+      + installGuideCoverTimeValue / normalizeInstallGuideVideoSpeed(installGuideVideoSpeed);
+    const installGuidePercent = installGuideProgress && installGuideProgress.total > 0
+      ? Math.min(100, Math.max(0, Math.round((installGuideProgress.done / installGuideProgress.total) * 100)))
+      : 0;
+    const installGuideProgressText = installGuideProgress && installGuideProgress.phase === 'transcode'
+      ? translate('steps.guideVideoTranscoding')
+      : installGuideProgress && installGuideProgress.total > 0
+        ? translate('steps.guideProgress', {
+            done: String(installGuideProgress.done),
+            total: String(installGuideProgress.total),
+          })
+        : translate('steps.guidePreparing');
+    const stepCurrentCardIndex = isStepsMode && stepAnimation.frames.length > 0
+      ? (() => {
+          const intervals = stepCardIntervals(stepAnimation);
+          const index = intervals.findIndex((interval) => stepCurrentTime <= interval.holdEnd + 1e-6);
+          return index >= 0 ? index : intervals.length - 1;
+        })()
+      : -1;
+    const stepCardNumberNow = stepCurrentCardIndex >= 0
+      ? (stepCardLabels[stepCurrentCardIndex] || String(stepCurrentCardIndex + 1))
+      : '0';
+    const stepEntryLabels = {};
+    if (isStepsMode) {
+      let previousStage = new Set();
+      stepAnimation.frames.forEach((frame, index) => {
+        const stage = Array.isArray(frame.stageRootIds) ? frame.stageRootIds : [];
+        for (const id of stage) {
+          if (!previousStage.has(id)) stepEntryLabels[id] = stepCardLabels[index] || String(index + 1);
+        }
+        previousStage = new Set(stage);
+      });
+    }
+    const stepMeasuredWidth = Math.max(240, stepTrackWidth || 720);
+    // 基准 100px/s；缩放只来自明确的 stepTimelineZoom，不随步骤数量/窗口宽度弹性缩放。
+    const stepPixelsPerSecond = STEP_PX_PER_SECOND * (stepTimelineZoom / 100);
+    const stepPoseSignature = isStepsMode
+      ? stepStageIds.join(',') + '|' + partOrder.map((id) => {
+          const part = parts[id];
+          if (!part) return '';
+          const matrix = Array.isArray(part.freeMatrix)
+            ? part.freeMatrix.map((value) => Number(value).toFixed(9)).join(',')
+            : 'null';
+          return id + ':' + String(part.foldStep) + ':' + matrix;
+        }).join('|')
+      : '';
+    const stepPoseOnlySignature = isStepsMode ? stepPoseOnlySignatureOf(parts, partOrder) : '';
+
+    // 视频封面：只在导出弹窗打开、视频模式、启用封面且当前视角/背景参数可用时生成预览。
+    // 走与导出共同的帧捕获路径，保证封面预览就是实际写入视频的 0.1 秒画面。
+    React.useEffect(() => {
+      const seq = ++installGuideCoverPreviewSeqRef.current;
+      if (
+        !installGuideOpen || installGuideMode !== 'video' || !installGuideCoverEnabled
+        || installGuideBusy || stepPlaying || !viewfinderVisible || !viewfinderRect
+        || stepAnimation.frames.length === 0
+      ) {
+        setInstallGuideCoverPreview(null);
+        setInstallGuideCoverPreviewBusy(false);
+        installGuideCoverPreviewPromiseRef.current = null;
+        return undefined;
+      }
+      let cancelled = false;
+      setInstallGuideCoverPreview(null);
+      setInstallGuideCoverPreviewBusy(true);
+      const timer = setTimeout(() => {
+        if (cancelled || seq !== installGuideCoverPreviewSeqRef.current) return;
+        const promise = (async () => {
+          try {
+            const canvas = await renderInstallGuideStillAt(installGuideCoverTime, resolveInstallGuideBackground());
+            if (!canvas || cancelled || seq !== installGuideCoverPreviewSeqRef.current) return;
+            const tw = Math.min(220, canvas.width);
+            const th = Math.max(1, Math.round(canvas.height * (tw / Math.max(1, canvas.width))));
+            const thumb = document.createElement('canvas');
+            thumb.width = tw;
+            thumb.height = th;
+            const tctx = thumb.getContext('2d');
+            if (!tctx) return;
+            tctx.drawImage(canvas, 0, 0, tw, th);
+            setInstallGuideCoverPreview(thumb.toDataURL('image/jpeg', 0.78));
+          } catch {
+            if (!cancelled && seq === installGuideCoverPreviewSeqRef.current) setInstallGuideCoverPreview(null);
+          } finally {
+            if (!cancelled && seq === installGuideCoverPreviewSeqRef.current) {
+              setInstallGuideCoverPreviewBusy(false);
+              installGuideCoverPreviewPromiseRef.current = null;
+            }
+          }
+        })();
+        installGuideCoverPreviewPromiseRef.current = promise;
+      }, 180);
+      installGuideCoverPreviewTimerRef.current = timer;
+      return () => {
+        cancelled = true;
+        if (installGuideCoverPreviewTimerRef.current === timer) installGuideCoverPreviewTimerRef.current = null;
+        clearTimeout(timer);
+      };
+    }, [
+      installGuideOpen,
+      installGuideMode,
+      installGuideCoverEnabled,
+      installGuideCoverTime,
+      installGuideBusy,
+      installGuideBackground,
+      viewfinderVisible,
+      viewfinderRect,
+      stepPlaying,
+      stepAnimation.frames.length,
+      stepTotalDuration,
+    ]);
+
     const timelineRoots = partOrder.filter((id) => parts[id] && !parts[id].parentId);
+    const stepMinimapGeometry = React.useMemo(
+      () => buildStepMinimapGeometry(parts, partOrder),
+      [parts, partOrder],
+    );
     const timelineTrackMap = new Map(
       (timeline.tracks || [])
         .filter((track) => track && track.type === 'root')
@@ -1976,7 +2822,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         }
         if (changed) {
           runAction(store, () =>
-            store.actions.setStatus(`已自动更新关键帧 @ ${at.toFixed(2)}s`),
+            store.actions.setStatus(translate('status.autoKeyframe', { time: at.toFixed(2) })),
           );
         }
       }, 120);
@@ -2003,8 +2849,8 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const activeSnapshot = snapshots.find((item) => item.id === activeSnapshotId) || null;
     const snapshotPoseDiffers = !!activeSnapshot && !snapshotMatchesCurrentPose(activeSnapshot, parts, partOrder);
     React.useEffect(() => {
-      if (!isAnimationMode && viewfinderOn) setViewfinderOn(false);
-    }, [isAnimationMode, viewfinderOn]);
+      if (!isAnimationMode && !isStepsMode && viewfinderSettingsOpen) setViewfinderSettingsOpen(false);
+    }, [isAnimationMode, isStepsMode, viewfinderSettingsOpen]);
 
     const calibrationPreviewFactor = (() => {
       const value = Number(calibrationDistance);
@@ -2252,7 +3098,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       selectedCount === isolatePartIds.length &&
       selectedPartIds.every((id) => isolateIdSet.has(id));
     // 参考图面板只存在 2D；3D 下自动回到零件面板
-    const alignAvailable = view === '3d' && (workspace === 'free' || workspace === 'animation');
+    const alignAvailable = view === '3d' && (workspace === 'free' || workspace === 'animation' || workspace === 'steps');
     const snapshotsAvailable = view === '3d' && (workspace === 'free' || workspace === 'animation');
     // 右栏区块的可见性由 workspace/view/mode 决定（见 render 段），不再有单一
     // activePanel；这里只保留「聚焦区块」与对齐开关两个派生值。
@@ -2330,6 +3176,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     React.useEffect(() => {
       if (!alignAvailable && alignActive) setAlignActive(false);
     }, [alignAvailable, alignActive]);
+
+    // 每次进入对齐重置为旧行为：面心重合 + 法线相对（相贴）。
+    React.useEffect(() => {
+      if (!alignActive) return;
+      setAlignCenter(true);
+      setAlignNormalMode('opposite');
+    }, [alignActive]);
 
     React.useEffect(() => {
       alignFirstFaceRef.current = alignFirstFace;
@@ -2457,7 +3310,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       selectedCount > 0 &&
       selectedPartIds.every((id) => !!parts[id] && !parts[id].parentId);
     React.useEffect(() => {
-      if (snapshotAnimating || timelinePlaying) return;
+      if (snapshotAnimating || timelinePlaying || stepPlaying) return;
       if (selectedAllRootsForGizmo && selectedPartId) {
         if (freeGizmoPartId !== selectedPartId) {
           runAction(store, () => store.actions.setFreeGizmo(selectedPartId, selectedCount));
@@ -2465,14 +3318,15 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       } else if (freeGizmoPartId) {
         runAction(store, () => store.actions.setFreeGizmo(null));
       }
-    }, [view, selectedCount, selectionKey, selectedPartId, selectedAllRootsForGizmo, freeGizmoPartId, snapshotAnimating, timelinePlaying]);
+    }, [view, selectedCount, selectionKey, selectedPartId, selectedAllRootsForGizmo, freeGizmoPartId, snapshotAnimating, timelinePlaying, stepPlaying]);
 
     /* ---- 绑定成功提示（覆盖画布/列表两种入口） ----
      * 注意：不要在状态文本变化时 clearTimeout。绑定完成后 store 会紧接着写一条
      * 状态（如自动关闭自由移动手柄），cleanup 若把隐藏定时器清掉，提示就永远留在屏幕上。 */
     React.useEffect(() => {
       const text = typeof snapshot.status === 'string' ? snapshot.status : '';
-      if (!text.includes('子零件绑定到父零件')) return undefined;
+      const bindPhrase = translate('bind.toast');
+      if (!text.includes(bindPhrase) && !text.includes('子零件绑定到父零件')) return undefined;
       setBindToast(text);
       if (bindToastTimerRef.current) clearTimeout(bindToastTimerRef.current);
       bindToastTimerRef.current = setTimeout(() => {
@@ -2700,7 +3554,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       }
       if (
         nextView === '3d' &&
-        (mode === 'draw' || mode === 'edit' || mode === 'selectPoints' || mode === 'assignHinge' || mode === 'bindParent')
+        (mode === 'draw' || mode === 'edit' || mode === 'selectPoints' || mode === 'assignHinge' || mode === 'bindParent' || mode === 'assemble')
       ) {
         setMode('select');
       }
@@ -2719,6 +3573,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       }
       if (nextView === '3d' && mode === 'calibrate') {
         runAction(store, () => store.actions.cancelCalibration());
+      }
+      if (nextView !== '2d' && mode === 'followTarget') {
+        runAction(store, () => store.actions.cancelFollowTool());
       }
       if (nextView === '3d' && referenceEdit) {
         referenceDragRef.current = null;
@@ -2739,9 +3596,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       }
     };
 
-    /** 三工作模式：图纸 / 自由 / 动画；姿态与镜头互相独立。 */
+    /** 四工作模式：图纸 / 自由 / 动画 / 步骤动画；姿态与镜头互相独立。 */
     const switchWorkspace = (nextWorkspace) => {
-      if (!['drawing', 'free', 'animation'].includes(nextWorkspace)) return;
+      if (!['drawing', 'free', 'animation', 'steps'].includes(nextWorkspace)) return;
       if (nextWorkspace === workspace) return;
       const scene = sceneRef.current;
       if (view === '3d' && scene && typeof scene.getCameraPose === 'function') {
@@ -2753,10 +3610,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       if (nextWorkspace !== 'drawing' && (selectedGuideVertexIds.length > 0 || selectedGuideEdgeIds.length > 0)) {
         runAction(store, () => store.actions.clearGuideSelection());
       }
-      if (nextWorkspace !== 'drawing' && (mode === 'draw' || mode === 'edit' || mode === 'selectPoints' || mode === 'assignHinge' || mode === 'bindParent')) {
+      if (nextWorkspace !== 'drawing' && (mode === 'draw' || mode === 'edit' || mode === 'selectPoints' || mode === 'assignHinge' || mode === 'bindParent' || mode === 'assemble')) {
         setMode('select');
       }
       setTimelineSelectedKey(null);
+      if (mode === 'followTarget') {
+        runAction(store, () => store.actions.cancelFollowTool());
+      }
       if (nextWorkspace !== 'drawing' && referenceEdit) {
         referenceDragRef.current = null;
         referencePanRef.current = null;
@@ -2796,6 +3656,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     // 统一生成：手绘与参考选取都走同一份草稿推断（C5）。
     const handleCommitParts = () => runAction(store, () => store.actions.commitDrawParts());
 
+    const handleSelectTool = () => {
+      // 显式退出所有工具/子状态；参考图编辑的本地拖动引用也要清掉。
+      referenceDragRef.current = null;
+      referencePanRef.current = null;
+      runAction(store, () => store.actions.exitToolToSelect());
+    };
+
     const handleHingeTool = () => {
       if (!selectedPartId) {
         setStatus(translate('props.selectFirst'));
@@ -2810,19 +3677,30 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       runAction(store, () => store.actions.clearHinge(selectedPartId));
     };
 
-    const handleBindTool = () => {
+    const handleAssembleTool = () => {
+      if (mode === 'assemble') {
+        // 工具已激活：重复点击不再退出，用「选择」或 Esc 退出。
+        setStatus(translate('tool.exitHint'));
+        return;
+      }
+      if (selectedCount > 1) {
+        setStatus(translate('assemble.multiHint'));
+        return;
+      }
+      runAction(store, () => store.actions.setMode('assemble'));
+      setStatus(translate(selectedCount === 0 ? 'assemble.pickParent' : 'assemble.pickChildren'));
+    };
+
+    const handleFollowTool = () => {
+      if (view !== '2d') {
+        setStatus(translate('follow.bind2dOnly'));
+        return;
+      }
       if (selectedCount === 0) {
-        setStatus(translate('props.selectFirst'));
+        setStatus(translate('follow.selectFollowers'));
         return;
       }
-      runAction(store, () => store.actions.setMode('bindParent'));
-      const candidates = (store.get() || {}).bindCandidateIds;
-      if (!Array.isArray(candidates) || candidates.length === 0) {
-        runAction(store, () => store.actions.setMode('select'));
-        setStatus(translate('bind.noCandidate'));
-        return;
-      }
-      setStatus(translate('bind.pickParentHint'));
+      runAction(store, () => store.actions.startFollowTool());
     };
 
     const handleIsolate = () => {
@@ -2980,15 +3858,24 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const handleUndo = () => {
       if (timelinePlaying) stopTimelinePlayback(true);
       setTimelineSelectedKey(null);
+      // 撤销/重做是用户主动回看历史，不能让姿态变化再次触发“更新当前步骤”确认。
+      stepPoseSignatureRef.current = null;
+      stepPosePendingPromptRef.current = null;
+      setStepPosePrompt(null);
       const result = runAction(store, () => store.actions.undo());
       if (!result || !result.ok) setStatus(translate('history.empty'));
+      else syncStepUiAfterHistory(store.get() || {});
     };
 
     const handleRedo = () => {
       if (timelinePlaying) stopTimelinePlayback(true);
       setTimelineSelectedKey(null);
+      stepPoseSignatureRef.current = null;
+      stepPosePendingPromptRef.current = null;
+      setStepPosePrompt(null);
       const result = runAction(store, () => store.actions.redo());
       if (!result || !result.ok) setStatus(translate('history.empty'));
+      else syncStepUiAfterHistory(store.get() || {});
     };
 
     const handleResetPose = () => {
@@ -3176,13 +4063,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       setFileMenuOpen(false);
       const base = projectName || defaultProjectName();
       setProjectDialogKind('saveAs');
-      setNewProjectName(base + ' 副本');
-      setNewProjectPlaceholder(base + ' 副本');
+      setNewProjectName(base + ' ' + translate('project.copySuffix'));
+      setNewProjectPlaceholder(base + ' ' + translate('project.copySuffix'));
       setNewProjectConfirmOpen(true);
     };
 
     const uniqueProjectCopyName = async (base) => {
-      const wanted = String(base || '').trim() || defaultProjectName() + ' 副本';
+      const wanted = String(base || '').trim() || defaultProjectName() + ' ' + translate('project.copySuffix');
       let names = new Set();
       try {
         const list = await listStorageProjects();
@@ -3191,8 +4078,8 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         names = new Set();
       }
       if (!names.has(wanted)) return wanted;
-      let candidate = wanted + ' (副本)';
-      for (let i = 2; names.has(candidate); i += 1) candidate = wanted + ' (副本 ' + i + ')';
+      let candidate = wanted + ' ' + translate('project.copySuffixParen');
+      for (let i = 2; names.has(candidate); i += 1) candidate = wanted + ' ' + translate('project.copySuffixParenN', { n: i });
       return candidate;
     };
 
@@ -3202,7 +4089,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     };
 
     const handleStartRenameProject = () => {
-      setProjectNameDraft(projectName || '未命名项目');
+      setProjectNameDraft(projectName || translate('project.untitled'));
       setProjectNameEditing(true);
     };
 
@@ -3223,9 +4110,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         const result = await store.actions.renameProject(next);
         if (result && result.ok) {
           setProjectName(result.name || next);
-          setStatus('项目已重命名为：' + (result.name || next));
+          setStatus(translate('project.renameDone', { name: result.name || next }));
         } else {
-          setStatus('重命名失败：' + ((result && result.error) || '未知错误'));
+          setStatus(translate('project.renameFailed', { error: (result && result.error) || translate('project.unknownError') }));
         }
       } finally {
         projectNameSavingRef.current = false;
@@ -3239,11 +4126,11 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       if (!singleProjectMode && projectDialogKind === 'saveAs') {
         setNewProjectBusy(true);
         try {
-          const raw = newProjectName.trim() || newProjectPlaceholder || (projectName || defaultProjectName()) + ' 副本';
+          const raw = newProjectName.trim() || newProjectPlaceholder || (projectName || defaultProjectName()) + ' ' + translate('project.copySuffix');
           const name = await uniqueProjectCopyName(raw);
           const result = await store.actions.duplicateProjectAs(name);
           if (!result || result.ok !== true) {
-            setStatus(translate('file.saveAsFailed', { error: (result && result.error) || '未知错误' }));
+            setStatus(translate('file.saveAsFailed', { error: (result && result.error) || translate('project.unknownError') }));
             return;
           }
           setNewProjectConfirmOpen(false);
@@ -3266,7 +4153,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           // 静态版只有一个 IndexedDB 项目：重置后立即落盘，避免刷新又回到旧内容。
           await store.actions.saveNow();
           setNewProjectConfirmOpen(false);
-          setStatus('已重置当前项目（静态版只有一个项目）');
+          setStatus(translate('project.resetDone'));
         } finally {
           setNewProjectBusy(false);
         }
@@ -3276,7 +4163,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       try {
         const result = await store.actions.newProject(name);
         if (!result || result.ok !== true) {
-          setStatus('新建项目失败：' + ((result && result.error) || '未知错误'));
+          setStatus(translate('project.newFailed', { error: (result && result.error) || translate('project.unknownError') }));
           return;
         }
         setNewProjectConfirmOpen(false);
@@ -3289,10 +4176,28 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         setTimelineTime(0);
         timelineTimeRef.current = 0;
         setTimelineZoom(100);
-        setTimelineHeight(258);
+        setTimelineHeights({ animation: TIMELINE_HEIGHT_DEFAULT, steps: TIMELINE_HEIGHT_DEFAULT });
+        const newTimelinePrefId = result.project && result.project.id ? result.project.id : currentProjectId;
+        writeUiPref(newTimelinePrefId, 'timelineHeight.animation', String(TIMELINE_HEIGHT_DEFAULT));
+        writeUiPref(newTimelinePrefId, 'timelineHeight.steps', String(TIMELINE_HEIGHT_DEFAULT));
         setTimelineCollapsed(false);
         setTimelineSnap(true);
-        setViewfinderOn(false);
+        setViewfinderSettingsOpen(false);
+        setViewfinderConfigs({
+          animation: { ...DEFAULT_VIEWFINDER_CONFIG },
+          steps: { ...DEFAULT_VIEWFINDER_CONFIG },
+        });
+        setStepPromptPosition(null);
+        setStepPhotos([]);
+        setCameraFov(CAMERA_FOV_DEFAULT);
+        setCameraTuningOpen(false);
+        if (result.project && result.project.id) writeUiPref(result.project.id, 'cameraFov', String(CAMERA_FOV_DEFAULT));
+        setInstallGuideBackground(defaultGuideBackground());
+        setStepPhotoSectionCollapsed(false);
+        setStepPhotoDragIndex(null);
+        setStepPhotoDropIndex(null);
+        setStepPhotoPreview(null);
+        setStepPhotoClearConfirm(false);
         setPanel('parts');
         workspaceCamerasRef.current = { free: null, animation: null };
         const activeScene = sceneRef.current;
@@ -3300,7 +4205,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           if (typeof activeScene.resetCameraPose === 'function') activeScene.resetCameraPose();
           if (typeof activeScene.setView === 'function') activeScene.setView('2d');
         }
-        setStatus('已新建项目：' + name);
+        setStatus(translate('project.newDone', { name }));
       } finally {
         setNewProjectBusy(false);
       }
@@ -3328,14 +4233,20 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     };
 
     const reportImportFailure = (error) => {
+      const raw = (typeof error === 'string' ? error : messageOf(error)) || '';
+      const known = {
+        'reference.readFailed': 'error.referenceRead',
+        'reference.sizeInvalid': 'error.referenceSize',
+        'reference.decodeFailed': 'error.referenceDecode',
+      };
       setStatus(
         translate('status.importFailed', {
-          error: (typeof error === 'string' ? error : messageOf(error)) || translate('common.unknown'),
+          error: known[raw] ? translate(known[raw]) : (raw || translate('common.unknown')),
         }),
       );
     };
 
-    const handleFileChange = async (event) => {
+    const handleReferenceImportFileChange = (event) => {
       const input = event.target;
       const file = input && input.files && input.files[0];
       try {
@@ -3343,46 +4254,97 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       } catch {
         /* ignore */
       }
-      if (!file) return;
+      setReferenceImportFile(file || null);
+      setReferenceImportError('');
+    };
+
+    const referenceImportErrorText = (error) => {
+      const raw = (typeof error === 'string' ? error : messageOf(error)) || '';
+      const known = {
+        'reference.readFailed': 'error.referenceRead',
+        'reference.sizeInvalid': 'error.referenceSize',
+        'reference.decodeFailed': 'error.referenceDecode',
+        'empty': 'reference.importNoSegments',
+        'bad-image': 'reference.unsupportedFile',
+        'bad-size': 'reference.unsupportedFile',
+        'parse-failed': 'reference.importParseFailed',
+        'no-segments': 'reference.importNoSegments',
+        'split-failed': 'reference.importSplitFailed',
+      };
+      if (known[raw]) return translate(known[raw]);
+      return raw || translate('common.unknown');
+    };
+
+    const closeReferenceImport = () => {
+      if (referenceImportBusy) return;
+      setReferenceImportOpen(false);
+      setReferenceImportFile(null);
+      setReferenceImportError('');
+    };
+
+    const handleConfirmReferenceImport = async () => {
+      if (referenceImportBusy) return;
+      const file = referenceImportFile;
+      if (!file) {
+        setReferenceImportError(translate('reference.importFileRequired'));
+        return;
+      }
+      setReferenceImportBusy(true);
+      setReferenceImportError('');
       try {
-        if (isRasterReferenceFile(file)) {
-          // PNG/JPEG → 参考图：FileReader 读 dataURL，Image 取自然尺寸，store 记录
-          // meta/变换；成功后适配一次视图。
+        let result = null;
+        if (isSvgReferenceFile(file)) {
+          const curveSegments = Number(referenceImportPrecision);
+          if (!Number.isFinite(curveSegments) || curveSegments < 8 || curveSegments > 128) {
+            setReferenceImportError(translate('reference.importPrecisionRange'));
+            return;
+          }
+          const text = await file.text();
+          result = await store.actions.importSvgText(text, file.name, {
+            curveSegments,
+            autoOptimize: referenceImportAuto,
+            clearGuides: referenceImportClear,
+          });
+        } else if (isRasterReferenceFile(file)) {
           const dataUrl = await readFileAsDataUrl(file);
           const size = await readImageSize(dataUrl);
-          const result = await store.actions.importReferenceImage(
+          result = await store.actions.importReferenceImage(
             dataUrl,
             size.width,
             size.height,
             file.name,
+            { clearGuides: referenceImportClear },
           );
-          if (result && result.ok === false) {
-            reportImportFailure(result.error);
-            return;
-          }
-          fitSceneView();
-          setPanel('reference');
-          // 参考图也属于项目文档；导入完成立即落盘，不依赖后续是否还有绘图操作。
-          try { await store.actions.saveNow(); } catch { /* 自动保存错误由 store 记录 */ }
+        } else {
+          setReferenceImportError(translate('reference.unsupportedFile'));
           return;
         }
-        // SVG → 仍走 importSvgText，保持既有行为。
-        const text = await file.text();
-        const result = await store.actions.importSvgText(text, file.name);
-        if (result && result.ok === true) {
-          fitSceneView();
-          setPanel('reference');
-          try { await store.actions.saveNow(); } catch { /* 自动保存错误由 store 记录 */ }
+        if (!result || result.ok !== true) {
+          setReferenceImportError(referenceImportErrorText(result && result.error));
+          return;
         }
-        if (result && result.ok === false) {
-          // The store also writes a detailed status; replace it with the
-          // translated one while keeping the error code for debugging.
-          reportImportFailure(result.error);
-        }
+        setReferenceImportOpen(false);
+        setReferenceImportFile(null);
+        setReferenceImportAuto(true);
+        setReferenceImportClear(true);
+        fitSceneView();
+        setPanel('reference');
+        try { await store.actions.saveNow(); } catch { /* 自动保存错误由 store 记录 */ }
       } catch (error) {
-        reportImportFailure(error);
+        setReferenceImportError(referenceImportErrorText(error));
+      } finally {
+        setReferenceImportBusy(false);
       }
     };
+
+    React.useEffect(() => {
+      if (!referenceImportOpen) return undefined;
+      const onKeyDown = (event) => {
+        if (event.key === 'Escape') closeReferenceImport();
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }, [referenceImportOpen, referenceImportBusy]);
 
     const handleGlobalStep = (value) => {
       const next = Math.round(Number(value));
@@ -3394,14 +4356,172 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       runAction(store, () => store.actions.setFaceColor(face, value));
     };
 
+    const hideRailTooltip = () => {
+      setRailTooltip((current) => (current ? null : current));
+    };
+
+    const showRailTooltip = (element, text) => {
+      if (!element || !text || typeof window === 'undefined') return;
+      const rect = element.getBoundingClientRect();
+      const top = Math.min(Math.max(rect.top + rect.height / 2, 24), window.innerHeight - 24);
+      setRailTooltip({ text, left: rect.right + 9, top });
+    };
+
+    const railTooltipProps = (text) => ({
+      disableNativeTitle: true,
+      onPointerEnter: (event) => showRailTooltip(event.currentTarget, text),
+      onPointerLeave: hideRailTooltip,
+      onFocus: (event) => showRailTooltip(event.currentTarget, text),
+      onBlur: hideRailTooltip,
+    });
+
+    const handleLocaleChange = (nextLocale) => {
+      if (t && typeof t.setLocale === 'function') t.setLocale(nextLocale);
+    };
+
     const handleToggleGrid = () => {
       runAction(store, () => store.actions.setShowGrid(!showGrid));
     };
 
-    const handleSvgCurveSegments = (value) => {
-      const next = Math.round(Number(value));
-      if (!Number.isFinite(next)) return;
-      runAction(store, () => store.actions.setSvgCurveSegments(next));
+    const handleViewfinderRatioChange = (key) => {
+      if (!viewfinderVisible) return;
+      updateViewfinderConfig((previous) => ({
+        ...previous,
+        ratio: key,
+        rect: viewfinderRect
+          ? fitViewfinderRectToRatio(viewfinderRect, viewfinderViewport, key)
+          : previous.rect,
+      }));
+    };
+
+    const handleViewfinderPointerDown = (event) => {
+      if (!viewfinderSettingsOpen || !viewfinderVisible || !viewfinderRect) return;
+      if (event.button !== undefined && event.button !== 0) return;
+      if (event.target && event.target.closest && event.target.closest('.pfd-viewfinder-handle')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* 忽略 */ }
+      viewfinderDragRef.current = {
+        pointerId: event.pointerId,
+        kind: 'move',
+        startX: event.clientX,
+        startY: event.clientY,
+        rect: { ...viewfinderRect },
+      };
+    };
+
+    const handleViewfinderResizePointerDown = (event, corner) => {
+      if (!viewfinderSettingsOpen || !viewfinderVisible || !viewfinderRect) return;
+      if (event.button !== undefined && event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* 忽略 */ }
+      viewfinderDragRef.current = {
+        pointerId: event.pointerId,
+        kind: 'resize',
+        corner,
+        startX: event.clientX,
+        startY: event.clientY,
+        rect: { ...viewfinderRect },
+      };
+    };
+
+    const handleViewfinderPointerMove = (event) => {
+      const drag = viewfinderDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      if (drag.kind === 'move') {
+        const viewport = viewfinderViewport;
+        const left = Math.min(Math.max(0, drag.rect.left + dx), Math.max(0, viewport.width - drag.rect.width));
+        const top = Math.min(Math.max(0, drag.rect.top + dy), Math.max(0, viewport.height - drag.rect.height));
+        updateViewfinderConfig({ rect: { ...drag.rect, left, top } });
+      } else {
+        updateViewfinderConfig({ rect: resizeViewfinderRect(drag.rect, drag.corner, dx, dy, viewfinderRatio, viewfinderViewport) });
+      }
+    };
+
+    const handleViewfinderPointerUp = (event) => {
+      const drag = viewfinderDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      viewfinderDragRef.current = null;
+      try {
+        if (event.currentTarget.hasPointerCapture && event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch { /* 忽略 */ }
+    };
+
+    const handleViewfinderPointerCancel = (event) => {
+      const drag = viewfinderDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      viewfinderDragRef.current = null;
+    };
+
+    const handleStepPromptPointerDown = (event) => {
+      if (!isStepsMode || !viewfinderSettingsOpen) return;
+      if (event.button !== undefined && event.button !== 0) return;
+      const el = event.currentTarget;
+      const parent = containerRef.current;
+      if (!el || !parent) return;
+      const rect = el.getBoundingClientRect();
+      const parentRect = parent.getBoundingClientRect();
+      event.preventDefault();
+      event.stopPropagation();
+      const left = rect.left - parentRect.left;
+      const top = rect.top - parentRect.top;
+      setStepPromptPosition({ left, top });
+      stepPromptDragRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        left,
+        top,
+        width: rect.width,
+        height: rect.height,
+      };
+      try { if (typeof el.setPointerCapture === 'function') el.setPointerCapture(event.pointerId); } catch { /* 忽略 */ }
+    };
+
+    const handleStepPromptPointerMove = (event) => {
+      const drag = stepPromptDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      const parent = containerRef.current;
+      const width = Math.max(0, (parent && parent.clientWidth) || viewfinderViewport.width);
+      const height = Math.max(0, (parent && parent.clientHeight) || viewfinderViewport.height);
+      const left = Math.min(Math.max(0, drag.left + event.clientX - drag.startX), Math.max(0, width - drag.width));
+      const top = Math.min(Math.max(0, drag.top + event.clientY - drag.startY), Math.max(0, height - drag.height));
+      setStepPromptPosition({ left, top });
+    };
+
+    const handleStepPromptPointerUp = (event) => {
+      const drag = stepPromptDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      stepPromptDragRef.current = null;
+      try {
+        if (event.currentTarget.hasPointerCapture && event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch { /* 忽略 */ }
+    };
+
+    const handleStepPromptPointerCancel = (event) => {
+      const drag = stepPromptDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      stepPromptDragRef.current = null;
+    };
+
+    const handleGridSnap = (value) => {
+      runAction(store, () => store.actions.setGridSnap(value));
+    };
+
+    const handleGridStepCommit = (event) => {
+      const value = Number(event.target.value);
+      if (Number.isFinite(value) && value > 0) {
+        runAction(store, () => store.actions.setGridStep(value));
+      } else {
+        event.target.value = String(gridStep);
+      }
     };
 
     const handleTogglePartVisible = (partId) => {
@@ -3940,7 +5060,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
 
     const handleMeasureTool = () => {
       if (mode === 'measure') {
-        runAction(store, () => store.actions.cancelMeasure());
+        setStatus(translate('tool.exitHint'));
         return;
       }
       if (view !== '2d') return;
@@ -3949,7 +5069,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
 
     const handleCalibrationTool = () => {
       if (mode === 'calibrate') {
-        runAction(store, () => store.actions.cancelCalibration());
+        setStatus(translate('tool.exitHint'));
         return;
       }
       if (view !== '2d') return;
@@ -3970,7 +5090,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         const key = String(event.key || '').toLowerCase();
         if (key === 'v') {
           event.preventDefault();
-          setMode('select');
+          handleSelectTool();
           return;
         }
         if (view !== '2d' || workspace !== 'drawing') return;
@@ -3981,7 +5101,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             return;
           }
           if (drawToolActive) {
-            setMode('select');
+            setPanel('draw');
             return;
           }
           setMode(selectedPartIds.length === 1 ? 'edit' : sketchMode);
@@ -3990,13 +5110,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         }
         if (key === 'm') {
           event.preventDefault();
-          if (mode === 'measure') runAction(store, () => store.actions.cancelMeasure());
+          if (mode === 'measure') setStatus(translate('tool.exitHint'));
           else runAction(store, () => store.actions.startMeasure());
           return;
         }
         if (key === 'c') {
           event.preventDefault();
-          if (mode === 'calibrate') runAction(store, () => store.actions.cancelCalibration());
+          if (mode === 'calibrate') setStatus(translate('tool.exitHint'));
           else {
             setCalibrationTarget(hasReferenceLayerForCalibration ? 'both' : 'model');
             runAction(store, () => store.actions.startCalibration());
@@ -4341,6 +5461,1701 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       }
       handleTimelinePlay();
     };
+
+    /* ---- 步骤动画（独立照片式编排） ---- */
+    const applyStepStage = (ids) => {
+      const next = Array.from(new Set(Array.isArray(ids) ? ids : []));
+      setStepStageIds(next);
+      const scene = sceneRef.current;
+      if (scene && typeof scene.setStageRootIds === 'function') scene.setStageRootIds(next);
+    };
+
+    /** 撤销/重做后把步骤模式的本地播放头、选择与舞台同步到恢复后的步骤数据。 */
+    const syncStepUiAfterHistory = (stateNow) => {
+      if (!isStepsMode) return;
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const timing = stepFrameTimes(animation);
+      const time = Math.min(timing.total, Math.max(0, Number(stepTimeRef.current) || 0));
+      const stage = stepStageAtTime(animation, time);
+      let nextSelected = null;
+      if (stepSelectedFrameId && animation.frames.some((frame) => frame.id === stepSelectedFrameId)) {
+        nextSelected = stepSelectedFrameId;
+      } else {
+        const index = timing.times.findIndex((t) => Math.abs(t - time) < 1e-3);
+        if (index >= 0) nextSelected = animation.frames[index].id;
+      }
+      stepTimeRef.current = time;
+      setStepTime(time);
+      setStepSelectedFrameId(nextSelected);
+      setStepSelectedCameraKeyId(null);
+      setStepRangeSelectedIds((previous) => previous.filter((id) => animation.frames.some((frame) => frame.id === id)));
+      applyStepStage(stage);
+      try {
+        const compiled = buildStepTimeline(animation, stateNow);
+        const scene = sceneRef.current;
+        if (scene && typeof scene.showTimelineFrame === 'function') scene.showTimelineFrame(compiled, time);
+      } catch { /* 场景尚未初始化时忽略 */ }
+    };
+
+    const stateNowPartExists = (stateNow, partId) => !!(stateNow && stateNow.parts && stateNow.parts[partId]);
+
+    const loadStepFrame = (animation, frameId) => {
+      const source = animation || stepAnimation;
+      const index = source.frames.findIndex((frame) => frame.id === frameId);
+      if (index < 0) return;
+      const frame = source.frames[index];
+      const times = stepFrameTimes(source).times;
+      const compiled = buildStepTimeline(source, store.get() || {});
+      const at = times[index] || 0;
+      runAction(store, () => store.actions.applyTimelineTime(at, compiled, { visibility: false }));
+      if (frame.partId && stateNowPartExists(store.get(), frame.partId)) {
+        runAction(store, () => store.actions.selectPart(frame.partId));
+      }
+      setStepSelectedFrameId(frame.id);
+      setStepTime(at);
+      stepTimeRef.current = at;
+      applyStepStage(frame.stageRootIds || []);
+    };
+
+    const cancelStepScrubPreview = () => {
+      if (stepScrubPreviewRafRef.current) {
+        cancelAnimationFrame(stepScrubPreviewRafRef.current);
+        stepScrubPreviewRafRef.current = 0;
+      }
+      stepScrubPreviewTimeRef.current = null;
+    };
+
+    /** 拖动播放头时把同一帧内的多次 pointermove 合并为一次场景更新（与播放一样每 rAF 一次）。 */
+    const scheduleStepScrubPreview = (time) => {
+      const next = Math.min(stepTotalDuration, Math.max(0, Number(time) || 0));
+      stepTimeRef.current = next;
+      setStepTime(next);
+      stepScrubPreviewTimeRef.current = next;
+      if (stepScrubPreviewRafRef.current) return next;
+      stepScrubPreviewRafRef.current = requestAnimationFrame(() => {
+        stepScrubPreviewRafRef.current = 0;
+        const at = stepScrubPreviewTimeRef.current;
+        stepScrubPreviewTimeRef.current = null;
+        if (at === null) return;
+        const scene = sceneRef.current;
+        if (scene && typeof scene.showTimelineFrame === 'function') {
+          try { scene.showTimelineFrame(stepTimeline, at); } catch { /* 忽略 */ }
+        }
+      });
+      return next;
+    };
+
+    /** 松手后下一帧再按最新时间和最新步骤数据刷新一次场景，清掉快速拖动留下的旧姿态。 */
+    const scheduleStepScrubReleaseRefresh = () => {
+      if (stepScrubReleaseRefreshRef.current) cancelAnimationFrame(stepScrubReleaseRefreshRef.current);
+      stepScrubReleaseRefreshRef.current = requestAnimationFrame(() => {
+        stepScrubReleaseRefreshRef.current = 0;
+        if (stepScrubRef.current) return;
+        const scene = sceneRef.current;
+        if (!scene || typeof scene.showTimelineFrame !== 'function') return;
+        try {
+          const stateNow = store.get() || {};
+          const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+          const compiled = buildStepTimeline(animation, stateNow);
+          const at = Math.min(stepFrameTimes(animation).total, Math.max(0, stepTimeRef.current));
+          if (typeof scene.sync === 'function') scene.sync(stateNow);
+          scene.showTimelineFrame(compiled, at);
+          if (typeof scene.requestRender === 'function') scene.requestRender();
+        } catch { /* 忽略 */ }
+      });
+    };
+
+    const previewStepAt = (time) => {
+      const next = Math.min(stepTotalDuration, Math.max(0, Number(time) || 0));
+      stepTimeRef.current = next;
+      setStepTime(next);
+      const scene = sceneRef.current;
+      if (scene && typeof scene.showTimelineFrame === 'function') {
+        try { scene.showTimelineFrame(stepTimeline, next); } catch { /* 忽略 */ }
+      }
+      return next;
+    };
+
+    const stopStepPlayback = (restore = true) => {
+      if (stepPlaybackRef.current) {
+        cancelAnimationFrame(stepPlaybackRef.current);
+        stepPlaybackRef.current = null;
+      }
+      setStepPlaying(false);
+      if (!restore) return;
+      const at = Math.min(stepTotalDuration, Math.max(0, stepTimeRef.current));
+      runAction(store, () => store.actions.applyTimelineTime(at, stepTimeline, { visibility: false }));
+      const stage = stepStageAtTime(stepAnimation, at);
+      stepTimeRef.current = at;
+      setStepTime(at);
+      applyStepStage(stage);
+      try {
+        const scene = sceneRef.current;
+        if (scene && typeof scene.showTimelineFrame === 'function') scene.showTimelineFrame(stepTimeline, at);
+      } catch { /* 忽略 */ }
+      const afterState = store.get() || {};
+      stepPoseSignatureRef.current = stepPoseOnlySignatureOf(afterState.parts || {}, afterState.partOrder || []);
+      const index = stepTiming.times.findIndex((t) => Math.abs(t - at) < 1e-3);
+      setStepSelectedFrameId(index >= 0 ? stepAnimation.frames[index].id : null);
+    };
+
+    const handleStepPlay = () => {
+      if (stepPlaying) {
+        stopStepPlayback(true);
+        return;
+      }
+      if (stepAnimation.frames.length === 0) return;
+      // 从照片编辑态点播放时始终从空舞台开头播放整段步骤动画。
+      if (stepSelectedFrameId || stepTimeRef.current >= stepTotalDuration - 1e-6) previewStepAt(0);
+      setStepPlaying(true);
+      const from = stepTimeRef.current;
+      const started = performance.now();
+      const tick = (now) => {
+        let next = from + (now - started) / 1000;
+        if (next >= stepTotalDuration - 1e-6) {
+          if (timelineLoopRef.current && stepTotalDuration > 0.1) {
+            next = next % stepTotalDuration;
+          } else {
+            stepTimeRef.current = stepTotalDuration;
+            previewStepAt(stepTotalDuration);
+            stopStepPlayback(true);
+            return;
+          }
+        }
+        previewStepAt(next);
+        stepPlaybackRef.current = requestAnimationFrame(tick);
+      };
+      stepPlaybackRef.current = requestAnimationFrame(tick);
+    };
+
+    const commitStepPreview = () => {
+      if (stepPlaying) return;
+      cancelStepScrubPreview();
+      const at = Math.min(stepTotalDuration, Math.max(0, stepTimeRef.current));
+      runAction(store, () => store.actions.applyTimelineTime(at, stepTimeline, { visibility: false }));
+      const stage = stepStageAtTime(stepAnimation, at);
+      setStepTime(at);
+      applyStepStage(stage);
+      try {
+        const scene = sceneRef.current;
+        if (scene && typeof scene.showTimelineFrame === 'function') scene.showTimelineFrame(stepTimeline, at);
+      } catch { /* 忽略 */ }
+      const afterState = store.get() || {};
+      stepPoseSignatureRef.current = stepPoseOnlySignatureOf(afterState.parts || {}, afterState.partOrder || []);
+      const index = stepTiming.times.findIndex((t) => Math.abs(t - at) < 1e-3);
+      setStepSelectedFrameId(index >= 0 ? stepAnimation.frames[index].id : null);
+    };
+
+    const stepTimeAtClientX = (clientX) => {
+      const scrollEl = stepScrollRef.current;
+      if (!scrollEl) return stepTimeRef.current;
+      const rect = scrollEl.getBoundingClientRect();
+      const at = (clientX - rect.left + scrollEl.scrollLeft - TIMELINE_BLEED) / stepPixelsPerSecond;
+      return Math.min(stepTotalDuration, Math.max(0, at));
+    };
+
+    const handleStepScrubPointerDown = (event) => {
+      if (stepPlaying) return;
+      if (event.button !== undefined && event.button !== 0) return;
+      event.stopPropagation();
+      event.preventDefault();
+      if (stepScrubReleaseRefreshRef.current) {
+        cancelAnimationFrame(stepScrubReleaseRefreshRef.current);
+        stepScrubReleaseRefreshRef.current = 0;
+      }
+      stepScrubRef.current = { pointerId: event.pointerId };
+      try {
+        if (event.currentTarget && typeof event.currentTarget.setPointerCapture === 'function') {
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }
+      } catch { /* 忽略 */ }
+      scheduleStepScrubPreview(stepTimeAtClientX(event.clientX));
+    };
+
+    const handleStepScrubPointerMove = (event) => {
+      const scrub = stepScrubRef.current;
+      if (!scrub || scrub.pointerId !== event.pointerId) return;
+      scheduleStepScrubPreview(stepTimeAtClientX(event.clientX));
+    };
+
+    const handleStepScrubPointerUp = (event) => {
+      const scrub = stepScrubRef.current;
+      if (!scrub || scrub.pointerId !== event.pointerId) return;
+      stepScrubRef.current = null;
+      try {
+        if (event.currentTarget && typeof event.currentTarget.releasePointerCapture === 'function') {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch { /* 忽略 */ }
+      commitStepPreview();
+      scheduleStepScrubReleaseRefresh();
+    };
+
+    const handleStepScrubPointerCancel = (event) => {
+      const scrub = stepScrubRef.current;
+      if (!scrub || scrub.pointerId !== event.pointerId) return;
+      stepScrubRef.current = null;
+      cancelStepScrubPreview();
+      if (stepScrubReleaseRefreshRef.current) {
+        cancelAnimationFrame(stepScrubReleaseRefreshRef.current);
+        stepScrubReleaseRefreshRef.current = 0;
+      }
+    };
+
+    const handleStepSelectFrame = (frameId) => {
+      if (stepPlaying) stopStepPlayback(false);
+      setStepRangeSelectedIds([]);
+      setStepMarquee(null);
+      stepMarqueeRef.current = null;
+      const source = normalizeStepAnimation(store.get().stepAnimation, store.get());
+      loadStepFrame(source, frameId);
+    };
+
+    const handleStepToggleGroup = (rootId) => {
+      if (stepPlaying) return;
+      const wasInStage = stepStageIds.includes(rootId);
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const selectedIndex = animation.frames.findIndex((frame) => frame.id === stepSelectedFrameId);
+      if (wasInStage) {
+        // 移走是结构操作，先弹确认；确认后再清理该组数据与直接相关步骤。
+        setStepRemoveGroupConfirm(rootId);
+        return;
+      }
+      const nextStage = [...stepStageIds, rootId];
+      const kind = 'stage-add';
+      const id = `step-${Date.now().toString(36)}-${animation.frames.length + 1}`;
+      const baseDelta = compactStepAnimation(animation, stateNow);
+      const effective = expandStepAnimation(baseDelta, stateNow);
+      const insertAt = selectedIndex >= 0 ? selectedIndex + 1 : effective.frames.length;
+      const previous = insertAt > 0 ? effective.frames[insertAt - 1] || null : null;
+      const frame = captureStepDelta(stateNow, previous, nextStage, { id, kind, rootId });
+      const deltaFrames = baseDelta.frames.slice();
+      deltaFrames.splice(insertAt, 0, frame);
+      const next = expandStepAnimation({ ...baseDelta, frames: deltaFrames }, stateNow);
+      runAction(store, () => store.actions.setStepAnimation(next, translate('steps.stageAdded')));
+      const times = stepFrameTimes(next).times;
+      const at = times[insertAt] || 0;
+      setStepSelectedFrameId(id);
+      setStepTime(at);
+      stepTimeRef.current = at;
+      applyStepStage(nextStage);
+      runAction(store, () => store.actions.selectPart(rootId));
+    };
+
+    const handleStepRemoveGroupCancel = () => {
+      setStepRemoveGroupConfirm(null);
+    };
+
+    const handleStepRemoveGroupConfirm = () => {
+      const rootId = stepRemoveGroupConfirm;
+      setStepRemoveGroupConfirm(null);
+      if (!rootId || stepPlaying) return;
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const selectedIndex = animation.frames.findIndex((frame) => frame.id === stepSelectedFrameId);
+      // 移走是结构操作：清理该组数据，并删除清理后舞台为空的直接相关步骤；
+      // 仍包含其他装配组的步骤保留（只移除该组的姿态/根矩阵/绑定）。
+      const next = removeStepGroup(animation, rootId, stateNow);
+      runAction(store, () => store.actions.setStepAnimation(next, translate('steps.groupRemoved')));
+      if (next.frames.length === 0) {
+        setStepSelectedFrameId(null);
+        setStepTime(0);
+        stepTimeRef.current = 0;
+        applyStepStage([]);
+        return;
+      }
+      let nextIndex = next.frames.findIndex((frame) => frame.id === stepSelectedFrameId);
+      if (nextIndex < 0 && selectedIndex >= 0) {
+        nextIndex = Math.min(selectedIndex, next.frames.length - 1);
+      }
+      if (nextIndex < 0) nextIndex = 0;
+      const chosen = next.frames[nextIndex];
+      const times = stepFrameTimes(next).times;
+      const at = times[nextIndex] || 0;
+      setStepSelectedFrameId(chosen.id);
+      setStepTime(at);
+      stepTimeRef.current = at;
+      applyStepStage(chosen.stageRootIds);
+    };
+
+    const handleStepPosePromptCancel = () => {
+      stepPosePendingPromptRef.current = null;
+      setStepPosePrompt(null);
+    };
+
+    const handleStepPosePromptConfirm = () => {
+      const prompt = stepPosePrompt;
+      stepPosePendingPromptRef.current = null;
+      setStepPosePrompt(null);
+      if (!prompt || stepPlaying) return;
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      if (animation.frames.length === 0) return;
+      const index = Math.min(Math.max(0, Number(prompt.index) || 0), animation.frames.length - 1);
+      const previous = animation.frames[index];
+      const captured = captureStepFrame(stateNow, stepStageIds, {
+        id: previous.id,
+        kind: previous.kind,
+        name: previous.name,
+        rootId: previous.rootId,
+        partId: previous.partId,
+      });
+      if (!stepFramePosesEqual(previous, captured)) {
+        const baseDelta = compactStepAnimation(animation, stateNow);
+        const effective = expandStepAnimation(baseDelta, stateNow);
+        const previousEffective = index > 0 ? effective.frames[index - 1] || null : null;
+        const delta = captureStepDelta(stateNow, previousEffective, stepStageIds, {
+          id: previous.id,
+          kind: previous.kind,
+          name: previous.name,
+          rootId: previous.rootId,
+          partId: previous.partId,
+        });
+        const deltaFrames = baseDelta.frames.slice();
+        deltaFrames[index] = delta;
+        const next = expandStepAnimation({ ...baseDelta, frames: deltaFrames }, stateNow);
+        runAction(store, () => store.actions.updateStepAnimationLive(next));
+      }
+      setStepSelectedFrameId(previous.id);
+    };
+
+    const handleStepMinimapFit = () => {
+      setStepMinimapView({ zoom: 1, x: 0, y: 0 });
+    };
+
+    const handleStepMinimapWheel = (event) => {
+      event.preventDefault();
+      const rect = event.currentTarget.getBoundingClientRect();
+      const width = Math.max(80, stepMinimapRect.width);
+      const height = Math.max(60, stepMinimapRect.height - STEP_MINIMAP_HEADER_HEIGHT);
+      const factor = Math.exp(-(Number(event.deltaY) || 0) * 0.0015);
+      const px = event.clientX - rect.left;
+      const py = event.clientY - rect.top;
+      setStepMinimapView((prev) => {
+        const nextZoom = Math.min(4, Math.max(0.5, prev.zoom * factor));
+        if (Math.abs(nextZoom - prev.zoom) < 1e-6) return prev;
+        const ratio = nextZoom / prev.zoom;
+        return {
+          zoom: nextZoom,
+          x: (px - width / 2) * (1 - ratio) + prev.x * ratio,
+          y: (py - height / 2) * (1 - ratio) + prev.y * ratio,
+        };
+      });
+    };
+
+    const handleStepMinimapPointerDown = (event) => {
+      const rightButton = event.button === 2;
+      if (event.button !== 0 && !rightButton) return;
+      const target = event.target;
+      const groupEl = target && typeof target.closest === 'function'
+        ? target.closest('[data-step-minimap-group]')
+        : null;
+      const rootId = !rightButton && groupEl ? groupEl.getAttribute('data-step-minimap-group') : null;
+      event.preventDefault();
+      try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+      stepMinimapPanRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        panX: stepMinimapView.x,
+        panY: stepMinimapView.y,
+        rootId,
+        moved: false,
+      };
+    };
+
+    const handleStepMinimapPointerMove = (event) => {
+      const drag = stepMinimapPanRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+      drag.moved = true;
+      setStepMinimapView((prev) => ({ ...prev, x: drag.panX + dx, y: drag.panY + dy }));
+    };
+
+    const handleStepMinimapPointerUp = (event) => {
+      const drag = stepMinimapPanRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      stepMinimapPanRef.current = null;
+      try {
+        if (event.currentTarget.hasPointerCapture && event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch { /* ignore */ }
+      if (!drag.moved && drag.rootId && !stepPlaying) handleStepToggleGroup(drag.rootId);
+    };
+
+    const handleStepMinimapPointerCancel = (event) => {
+      const drag = stepMinimapPanRef.current;
+      if (drag && drag.pointerId === event.pointerId) stepMinimapPanRef.current = null;
+    };
+
+    const handleStepMinimapHeaderPointerDown = (event) => {
+      if (event.button !== 0) return;
+      if (event.target && typeof event.target.closest === 'function' && event.target.closest('button')) return;
+      event.preventDefault();
+      try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+      stepMinimapMoveRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        left: stepMinimapRect.left,
+        top: stepMinimapRect.top,
+      };
+    };
+
+    const handleStepMinimapHeaderPointerMove = (event) => {
+      const drag = stepMinimapMoveRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      const canvas = containerRef.current;
+      const canvasWidth = canvas ? canvas.clientWidth : 0;
+      const canvasHeight = canvas ? canvas.clientHeight : 0;
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      setStepMinimapRect((prev) => ({
+        ...prev,
+        left: Math.min(Math.max(0, canvasWidth - prev.width), Math.max(0, drag.left + dx)),
+        top: Math.min(Math.max(0, canvasHeight - prev.height), Math.max(0, drag.top + dy)),
+      }));
+    };
+
+    const handleStepMinimapHeaderPointerUp = (event) => {
+      const drag = stepMinimapMoveRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      stepMinimapMoveRef.current = null;
+      try {
+        if (event.currentTarget.hasPointerCapture && event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch { /* ignore */ }
+    };
+
+    const handleStepMinimapResizePointerDown = (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+      stepMinimapResizeRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        width: stepMinimapRect.width,
+        height: stepMinimapRect.height,
+      };
+    };
+
+    const handleStepMinimapResizePointerMove = (event) => {
+      const drag = stepMinimapResizeRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      const canvas = containerRef.current;
+      const canvasHeight = canvas ? canvas.clientHeight : 0;
+      const dy = event.clientY - drag.startY;
+      setStepMinimapRect((prev) => ({
+        ...prev,
+        height: Math.min(Math.max(STEP_MINIMAP_MIN_HEIGHT, drag.height + dy), Math.max(STEP_MINIMAP_MIN_HEIGHT, canvasHeight - 80)),
+      }));
+    };
+
+    const handleStepMinimapResizePointerUp = (event) => {
+      const drag = stepMinimapResizeRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      stepMinimapResizeRef.current = null;
+      try {
+        if (event.currentTarget.hasPointerCapture && event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch { /* ignore */ }
+    };
+
+    const handleStepInsertAt = (slot) => {
+      if (stepPlaying) return;
+      if (stepAnimation.frames.length === 0 || stepStageIds.length === 0) return;
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const insertAt = Math.max(0, Math.min(animation.frames.length, Number(slot) || 0));
+      const id = `step-${Date.now().toString(36)}-${animation.frames.length + 1}`;
+      const boundPartId = selectedPartId || (Array.isArray(selectedPartIds) ? selectedPartIds[0] : null);
+      const boundRootId = boundPartId ? rootPartIdOf(stateNow.parts || {}, boundPartId) : null;
+      const baseDelta = compactStepAnimation(animation, stateNow);
+      const effective = expandStepAnimation(baseDelta, stateNow);
+      const previous = insertAt > 0 ? effective.frames[insertAt - 1] || null : null;
+      const captured = captureStepDelta(stateNow, previous, stepStageIds, {
+        id,
+        kind: 'normal',
+        partId: boundPartId || undefined,
+        rootId: boundRootId || undefined,
+      });
+      const deltaFrames = baseDelta.frames.slice();
+      deltaFrames.splice(insertAt, 0, captured);
+      const next = expandStepAnimation({ ...baseDelta, frames: deltaFrames }, stateNow);
+      runAction(store, () => store.actions.setStepAnimation(next, translate('steps.added')));
+      const times = stepFrameTimes(next).times;
+      const at = times[insertAt] || 0;
+      setStepSelectedFrameId(id);
+      setStepTime(at);
+      stepTimeRef.current = at;
+      applyStepStage(stepStageIds);
+    };
+
+    const handleStepCapture = (overwrite = false) => {
+      if (stepPlaying) stopStepPlayback(true);
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const selectedIndex = animation.frames.findIndex((frame) => frame.id === stepSelectedFrameId);
+      let nextAnimation;
+      let focusIndex;
+      let frameId;
+      let statusKey;
+      if (overwrite && selectedIndex >= 0) {
+        const previous = animation.frames[selectedIndex];
+        frameId = previous.id;
+        const captured = captureStepFrame(stateNow, stepStageIds, {
+          id: previous.id,
+          kind: previous.kind,
+          name: previous.name,
+          rootId: previous.rootId,
+          partId: previous.partId,
+        });
+        nextAnimation = {
+          ...animation,
+          frames: animation.frames.map((frame, index) => (index === selectedIndex ? captured : frame)),
+        };
+        focusIndex = selectedIndex;
+        statusKey = 'steps.overwritten';
+      } else {
+        frameId = `step-${Date.now().toString(36)}-${animation.frames.length + 1}`;
+        const boundPartId = selectedPartId || (Array.isArray(selectedPartIds) ? selectedPartIds[0] : null);
+        const boundRootId = boundPartId ? rootPartIdOf(stateNow.parts || {}, boundPartId) : null;
+        const captured = captureStepFrame(stateNow, stepStageIds, {
+          id: frameId,
+          kind: 'normal',
+          partId: boundPartId || undefined,
+          rootId: boundRootId || undefined,
+        });
+        const insertAt = selectedIndex >= 0 ? selectedIndex + 1 : animation.frames.length;
+        const frames = animation.frames.slice();
+        frames.splice(insertAt, 0, captured);
+        nextAnimation = { ...animation, frames };
+        focusIndex = insertAt;
+        statusKey = 'steps.added';
+      }
+      nextAnimation = normalizeStepAnimation(nextAnimation, stateNow);
+      runAction(store, () => store.actions.setStepAnimation(nextAnimation, translate(statusKey)));
+      const times = stepFrameTimes(nextAnimation).times;
+      const at = times[focusIndex] || 0;
+      setStepSelectedFrameId(nextAnimation.frames[focusIndex].id);
+      setStepTime(at);
+      stepTimeRef.current = at;
+      applyStepStage(nextAnimation.frames[focusIndex].stageRootIds || []);
+    };
+
+    const deleteStepFrameById = (frameId) => {
+      if (stepPlaying) stopStepPlayback(false);
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const index = animation.frames.findIndex((frame) => frame.id === frameId);
+      if (index < 0) return;
+      const baseDelta = compactStepAnimation(animation, stateNow);
+      const frames = baseDelta.frames.filter((frame) => frame.id !== frameId);
+      const missingGroup = firstMissingStepGroup(frames, stateNow.parts || {});
+      if (missingGroup) {
+        setStepMoveWarning(missingGroup);
+        return;
+      }
+      const next = expandStepAnimation({ ...baseDelta, frames }, stateNow);
+      setStepSelectedCameraKeyId(null);
+      runAction(store, () => store.actions.setStepAnimation(next, translate('steps.deleted')));
+      if (next.frames.length > 0) {
+        const nextIndex = Math.min(index, next.frames.length - 1);
+        loadStepFrame(next, next.frames[nextIndex].id);
+      } else {
+        setStepSelectedFrameId(null);
+        setStepTime(0);
+        stepTimeRef.current = 0;
+        applyStepStage([]);
+      }
+    };
+
+    const handleStepDeleteFrame = () => {
+      if (stepSelectedFrameId) deleteStepFrameById(stepSelectedFrameId);
+    };
+
+    const handleStepClearRequest = () => {
+      if (stepPlaying || stepAnimation.frames.length === 0) return;
+      setStepClearConfirmOpen(true);
+    };
+
+    const handleStepClearCancel = () => {
+      setStepClearConfirmOpen(false);
+    };
+
+    const handleStepClearConfirm = () => {
+      setStepClearConfirmOpen(false);
+      if (stepPlaying) stopStepPlayback(false);
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      if (animation.frames.length === 0 && animation.cameraKeys.length === 0) return;
+      const next = normalizeStepAnimation({ ...animation, frames: [], cameraKeys: [] }, stateNow);
+      stepCardDragRef.current = null;
+      stepCameraDragRef.current = null;
+      stepScrubRef.current = null;
+      setStepCardDrag(null);
+      setStepCameraDrag(null);
+      runAction(store, () => store.actions.setStepAnimation(next, translate('steps.cleared')));
+      setStepSelectedFrameId(null);
+      setStepSelectedCameraKeyId(null);
+      setStepTime(0);
+      stepTimeRef.current = 0;
+      applyStepStage([]);
+      if (stepScrollRef.current) stepScrollRef.current.scrollLeft = 0;
+    };
+
+    const handleStepMoveFrame = (delta) => {
+      if (stepPlaying) stopStepPlayback(false);
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const index = animation.frames.findIndex((frame) => frame.id === stepSelectedFrameId);
+      const target = index + (Number(delta) || 0);
+      if (index < 0 || target < 0 || target >= animation.frames.length) return;
+      const baseDelta = compactStepAnimation(animation, stateNow);
+      const frames = baseDelta.frames.slice();
+      const [item] = frames.splice(index, 1);
+      frames.splice(target, 0, item);
+      const missingGroup = firstMissingStepGroup(frames, stateNow.parts || {});
+      if (missingGroup) {
+        setStepMoveWarning(missingGroup);
+        return;
+      }
+      const next = expandStepAnimation({ ...baseDelta, frames }, stateNow);
+      runAction(store, () => store.actions.setStepAnimation(next, translate('steps.moved')));
+      loadStepFrame(next, item.id);
+    };
+
+    const handleStepDurationChange = (raw) => {
+      if (stepPlaying) return;
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const duration = Math.min(60, Math.max(0.1, Number(raw) || 1));
+      const next = normalizeStepAnimation({ ...animation, duration }, stateNow);
+      runAction(store, () => store.actions.setStepAnimation(next));
+      const times = stepFrameTimes(next).times;
+      const index = next.frames.findIndex((frame) => frame.id === stepSelectedFrameId);
+      const at = index >= 0 ? times[index] || 0 : 0;
+      setStepTime(at);
+      stepTimeRef.current = at;
+    };
+
+    const handleStepZoomStep = (factor) => {
+      setStepTimelineZoom((previous) => {
+        const next = Math.min(STEP_ZOOM_MAX, Math.max(STEP_ZOOM_MIN, Math.round(previous * factor)));
+        return next;
+      });
+    };
+
+    const handleStepZoomSlider = (raw) => {
+      const ratio = Math.min(1, Math.max(0, (Number(raw) || 0) / 100));
+      const next = STEP_ZOOM_MIN * Math.pow(STEP_ZOOM_MAX / STEP_ZOOM_MIN, ratio);
+      setStepTimelineZoom(Math.min(STEP_ZOOM_MAX, Math.max(STEP_ZOOM_MIN, Math.round(next))));
+    };
+
+    const handleStepFitZoom = () => {
+      const available = Math.max(120, stepMeasuredWidth - TIMELINE_BLEED * 2);
+      const desired = (available / Math.max(stepTotalDuration, 0.1)) / STEP_PX_PER_SECOND * 100;
+      setStepTimelineZoom(Math.min(STEP_ZOOM_MAX, Math.max(STEP_ZOOM_MIN, Math.round(desired))));
+      const el = stepScrollRef.current;
+      if (el) el.scrollLeft = 0;
+    };
+
+    const handleStepHoldChange = (raw) => {
+      if (stepPlaying) return;
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const hold = Math.min(60, Math.max(0, Number(raw) || 0));
+      const next = normalizeStepAnimation({ ...animation, hold }, stateNow);
+      runAction(store, () => store.actions.setStepAnimation(next));
+      const index = next.frames.findIndex((frame) => frame.id === stepSelectedFrameId);
+      const times = stepFrameTimes(next).times;
+      const at = index >= 0 ? times[index] || 0 : Math.min(stepTotalDuration, stepTimeRef.current);
+      setStepTime(at);
+      stepTimeRef.current = at;
+    };
+
+    const reorderStepFrameTo = (frameId, targetIndex) => {
+      if (stepPlaying) return;
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const index = animation.frames.findIndex((frame) => frame.id === frameId);
+      const target = Math.max(0, Math.min(animation.frames.length - 1, Number(targetIndex) || 0));
+      if (index < 0 || target === index) return;
+      const baseDelta = compactStepAnimation(animation, stateNow);
+      const frames = baseDelta.frames.slice();
+      const [item] = frames.splice(index, 1);
+      frames.splice(target, 0, item);
+      const missingGroup = firstMissingStepGroup(frames, stateNow.parts || {});
+      if (missingGroup) {
+        setStepMoveWarning(missingGroup);
+        return;
+      }
+      const next = expandStepAnimation({ ...baseDelta, frames }, stateNow);
+      runAction(store, () => store.actions.setStepAnimation(next, translate('steps.moved')));
+      loadStepFrame(next, item.id);
+    };
+
+    const reorderStepFramesTo = (frameIds, rawSlot) => {
+      if (stepPlaying) return;
+      const ids = Array.from(new Set(Array.isArray(frameIds) ? frameIds : [])).filter(Boolean);
+      if (ids.length === 0) return;
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const baseDelta = compactStepAnimation(animation, stateNow);
+      const original = baseDelta.frames;
+      const selected = new Set(ids);
+      const moving = original.filter((frame) => selected.has(frame.id));
+      if (moving.length === 0) return;
+      const rest = original.filter((frame) => !selected.has(frame.id));
+      const slot = Math.max(0, Math.min(original.length, Number(rawSlot) || 0));
+      const selectedBefore = original.slice(0, slot).filter((frame) => selected.has(frame.id)).length;
+      const insertAt = Math.max(0, Math.min(rest.length, slot - selectedBefore));
+      const frames = [...rest.slice(0, insertAt), ...moving, ...rest.slice(insertAt)];
+      const missingGroup = firstMissingStepGroup(frames, stateNow.parts || {});
+      if (missingGroup) {
+        setStepMoveWarning(missingGroup);
+        return;
+      }
+      const next = expandStepAnimation({ ...baseDelta, frames }, stateNow);
+      runAction(store, () => store.actions.setStepAnimation(next, translate('steps.moved')));
+      loadStepFrame(next, moving[0].id);
+    };
+
+    const deleteStepFramesByIds = (frameIds) => {
+      if (stepPlaying) stopStepPlayback(false);
+      const ids = new Set(Array.isArray(frameIds) ? frameIds : []);
+      if (ids.size === 0) return;
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const firstIndex = animation.frames.findIndex((frame) => ids.has(frame.id));
+      if (firstIndex < 0) return;
+      const baseDelta = compactStepAnimation(animation, stateNow);
+      const frames = baseDelta.frames.filter((frame) => !ids.has(frame.id));
+      const missingGroup = firstMissingStepGroup(frames, stateNow.parts || {});
+      if (missingGroup) {
+        setStepMoveWarning(missingGroup);
+        return;
+      }
+      const next = expandStepAnimation({ ...baseDelta, frames }, stateNow);
+      setStepSelectedCameraKeyId(null);
+      setStepRangeSelectedIds([]);
+      runAction(store, () => store.actions.setStepAnimation(next, translate('steps.deleted')));
+      if (next.frames.length > 0) {
+        const nextIndex = Math.min(firstIndex, next.frames.length - 1);
+        loadStepFrame(next, next.frames[nextIndex].id);
+      } else {
+        setStepSelectedFrameId(null);
+        setStepTime(0);
+        stepTimeRef.current = 0;
+        applyStepStage([]);
+      }
+    };
+
+    const stepInsertionSlotAtClientX = (clientX) => {
+      const scrollEl = stepScrollRef.current;
+      if (!scrollEl) return null;
+      const frames = stepAnimation.frames;
+      if (frames.length === 0) return 0;
+      const intervals = stepCardIntervals(stepAnimation);
+      const holdPx = Math.max(0, (Number(stepAnimation.hold) || 0) * stepPixelsPerSecond);
+      const rect = scrollEl.getBoundingClientRect();
+      const x = clientX - rect.left + scrollEl.scrollLeft;
+      let slot = 0;
+      let best = Infinity;
+      intervals.forEach((interval, i) => {
+        const left = TIMELINE_BLEED + interval.end * stepPixelsPerSecond;
+        const width = i === frames.length - 1
+          ? Math.max(holdPx, STEP_LAST_INSERT_WIDTH)
+          : Math.max(holdPx, STEP_MIN_INSERT_WIDTH);
+        const right = left + width;
+        const distance = x < left ? left - x : x > right ? x - right : 0;
+        if (distance < best) {
+          best = distance;
+          slot = i + 1;
+        }
+      });
+      return slot;
+    };
+
+    const handleStepCardPointerDown = (event, frame, index) => {
+      if (stepPlaying) return;
+      if (event.button !== undefined && event.button !== 0) return;
+      if (event.target && event.target.closest && event.target.closest('button')) return;
+      event.stopPropagation();
+      event.preventDefault();
+      const rect = event.currentTarget && typeof event.currentTarget.getBoundingClientRect === 'function'
+        ? event.currentTarget.getBoundingClientRect()
+        : { left: event.clientX, top: event.clientY, width: 100, height: 60 };
+      const rangeIds = stepRangeSelectedIds.length > 0 && stepRangeSelectedIds.includes(frame.id)
+        ? stepRangeSelectedIds.slice()
+        : null;
+      if (!rangeIds) {
+        setStepRangeSelectedIds([]);
+        setStepMarquee(null);
+      }
+      const drag = {
+        pointerId: event.pointerId,
+        frameId: frame.id,
+        frameIds: rangeIds && rangeIds.length > 0 ? rangeIds : [frame.id],
+        fromIndex: index,
+        targetIndex: index + 1,
+        startX: event.clientX,
+        pointerX: event.clientX,
+        pointerY: event.clientY,
+        offsetX: event.clientX - rect.left,
+        offsetY: event.clientY - rect.top,
+        width: rect.width || 100,
+        height: rect.height || 60,
+        moved: false,
+        delete: false,
+      };
+      stepCardDragRef.current = drag;
+      setStepCardDrag({ ...drag });
+      try {
+        if (event.currentTarget && typeof event.currentTarget.setPointerCapture === 'function') {
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }
+      } catch { /* 忽略 */ }
+    };
+
+    const handleStepCardPointerMove = (event) => {
+      const drag = stepCardDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      const dx = event.clientX - drag.startX;
+      if (!drag.moved && Math.abs(dx) < 4) return;
+      drag.moved = true;
+      drag.pointerX = event.clientX;
+      drag.pointerY = event.clientY;
+      const trackEl = stepTrackRef.current;
+      let outside = false;
+      if (trackEl) {
+        const rect = trackEl.getBoundingClientRect();
+        outside = event.clientY < rect.top || event.clientY > rect.bottom;
+      }
+      drag.delete = outside;
+      if (!outside) {
+        const target = stepInsertionSlotAtClientX(event.clientX);
+        if (target !== null) drag.targetIndex = target;
+      }
+      setStepCardDrag({ ...drag });
+    };
+
+    const handleStepCardPointerUp = (event) => {
+      const drag = stepCardDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      stepCardDragRef.current = null;
+      setStepCardDrag(null);
+      try {
+        if (event.currentTarget && typeof event.currentTarget.releasePointerCapture === 'function') {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch { /* 忽略 */ }
+      if (drag.moved) {
+        const frameIds = Array.isArray(drag.frameIds) && drag.frameIds.length > 0 ? drag.frameIds : [drag.frameId];
+        if (drag.delete) {
+          deleteStepFramesByIds(frameIds);
+        } else {
+          const fromIndex = stepAnimation.frames.findIndex((frame) => frame.id === drag.frameId);
+          const slot = Math.max(0, Math.min(stepAnimation.frames.length, Number(drag.targetIndex) || 0));
+          const targetIndex = slot > fromIndex ? slot - 1 : slot;
+          if (frameIds.length > 1) reorderStepFramesTo(frameIds, slot);
+          else if (fromIndex >= 0 && targetIndex !== fromIndex) reorderStepFrameTo(drag.frameId, targetIndex);
+          else handleStepSelectFrame(drag.frameId);
+        }
+      } else {
+        handleStepSelectFrame(drag.frameId);
+      }
+    };
+
+    const handleStepCardPointerCancel = (event) => {
+      const drag = stepCardDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      stepCardDragRef.current = null;
+      setStepCardDrag(null);
+    };
+
+    const handleStepCameraKeyPointerDown = (event, key) => {
+      if (stepPlaying) return;
+      if (event.button !== undefined && event.button !== 0) return;
+      event.stopPropagation();
+      event.preventDefault();
+      setStepSelectedCameraKeyId(key.id);
+      const drag = {
+        pointerId: event.pointerId,
+        keyId: key.id,
+        startX: event.clientX,
+        startTime: key.time,
+        time: key.time,
+        moved: false,
+      };
+      stepCameraDragRef.current = drag;
+      setStepCameraDrag({ ...drag });
+      try {
+        if (event.currentTarget && typeof event.currentTarget.setPointerCapture === 'function') {
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }
+      } catch { /* 忽略 */ }
+      previewStepAt(key.time);
+    };
+
+    const handleStepCameraKeyPointerMove = (event) => {
+      const drag = stepCameraDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId || stepPlaying) return;
+      event.stopPropagation();
+      if (!drag.moved && Math.abs(event.clientX - drag.startX) < 4) return;
+      drag.moved = true;
+      drag.time = stepTimeAtClientX(event.clientX);
+      setStepCameraDrag({ ...drag });
+      previewStepAt(drag.time);
+    };
+
+    const handleStepCameraKeyPointerUp = (event) => {
+      const drag = stepCameraDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      event.stopPropagation();
+      stepCameraDragRef.current = null;
+      setStepCameraDrag(null);
+      try {
+        if (event.currentTarget && typeof event.currentTarget.releasePointerCapture === 'function') {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch { /* 忽略 */ }
+      const stateNow = store.get() || {};
+      if (drag.moved && Math.abs(drag.time - drag.startTime) > 1e-6) {
+        const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+        const cameraKeys = animation.cameraKeys
+          .filter((key) => key.id === drag.keyId || Math.abs(key.time - drag.time) >= 1e-3)
+          .map((key) => (key.id === drag.keyId ? { ...key, time: drag.time } : key));
+        const next = normalizeStepAnimation({ ...animation, cameraKeys }, stateNow);
+        runAction(store, () => store.actions.setStepAnimation(next, translate('steps.cameraMoved')));
+        stepTimeRef.current = drag.time;
+        setStepTime(drag.time);
+        const scene = sceneRef.current;
+        if (scene && typeof scene.showTimelineFrame === 'function') {
+          try { scene.showTimelineFrame(buildStepTimeline(next, stateNow), drag.time); } catch { /* 忽略 */ }
+        }
+        commitStepPreview();
+      } else {
+        previewStepAt(drag.startTime);
+        commitStepPreview();
+      }
+      setStepSelectedCameraKeyId(drag.keyId);
+    };
+
+    const handleStepCameraKeyPointerCancel = (event) => {
+      const drag = stepCameraDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      stepCameraDragRef.current = null;
+      setStepCameraDrag(null);
+    };
+
+    const handleStepCameraKey = () => {
+      if (stepPlaying || stepAnimation.frames.length === 0) return;
+      const scene = sceneRef.current;
+      const camera = scene && typeof scene.getCameraPose === 'function' ? scene.getCameraPose() : null;
+      if (!camera) return;
+      const at = Math.min(stepTotalDuration, Math.max(0, stepTimeRef.current));
+      const existing = stepAnimation.cameraKeys.find((key) => Math.abs(key.time - at) < 0.02);
+      let cameraKeys;
+      if (existing) {
+        cameraKeys = stepAnimation.cameraKeys.filter((key) => key.id !== existing.id);
+      } else {
+        cameraKeys = [
+          ...stepAnimation.cameraKeys,
+          { id: `step-cam-${Date.now().toString(36)}-${stepAnimation.cameraKeys.length + 1}`, time: at, value: camera },
+        ];
+      }
+      const next = normalizeStepAnimation({ ...stepAnimation, cameraKeys }, store.get() || {});
+      setStepSelectedCameraKeyId(null);
+      runAction(store, () => store.actions.setStepAnimation(next, translate(existing ? 'steps.cameraRemoved' : 'steps.cameraSaved')));
+    };
+
+    const handleStepExport = () => {
+      if (stepPlaying) stopStepPlayback(false);
+      if (stepAnimation.frames.length === 0) return;
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const compiled = buildStepTimeline(animation, stateNow);
+      runAction(store, () => store.actions.replaceTimeline(compiled));
+      // 导出后停在空舞台起点，完整动画模式里的可见性轨道与时间轴一致。
+      runAction(store, () => store.actions.applyTimelineTime(0));
+      if (timelinePlaying) stopTimelinePlayback(true);
+      setTimelineTime(0);
+      timelineTimeRef.current = 0;
+      setStepSelectedFrameId(null);
+      setStepTime(0);
+      stepTimeRef.current = 0;
+      applyStepStage([]);
+      switchWorkspace('animation');
+    };
+
+    const stepCanvasBackground = () => {
+      let background = '#FDFBF7';
+      try {
+        const el = containerRef.current;
+        const color = el && typeof window !== 'undefined' && window.getComputedStyle
+          ? window.getComputedStyle(el).backgroundColor
+          : '';
+        if (color && color !== 'transparent' && color !== 'rgba(0, 0, 0, 0)') background = color;
+      } catch { /* 忽略 */ }
+      return background;
+    };
+
+    const buildStepPromptInfo = (animation, labels) => {
+      try {
+        const promptEl = stepPromptElRef.current;
+        const canvasEl = containerRef.current;
+        if (!promptEl || !canvasEl) return null;
+        const promptRect = promptEl.getBoundingClientRect();
+        const canvasRect = canvasEl.getBoundingClientRect();
+        return {
+          rect: {
+            left: promptRect.left - canvasRect.left,
+            top: promptRect.top - canvasRect.top,
+            width: promptRect.width,
+            height: promptRect.height,
+          },
+          labelText: translate('steps.currentStepWithTotal', { count: String(animation.frames.length) }),
+          labels,
+          holdEnds: stepCardIntervals(animation).map((interval) => interval.holdEnd),
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const handleInstallGuideModeSelect = (modeKey) => {
+      setInstallGuideMode(modeKey);
+      if (modeKey !== 'zip') {
+        setInstallGuideBackground((previous) => (previous.mode === 'transparent' ? { ...previous, mode: 'original' } : previous));
+      }
+    };
+
+    const resolveInstallGuideBackground = () => {
+      const mode = installGuideMode === 'zip'
+        ? installGuideBackground.mode
+        : (installGuideBackground.mode === 'transparent' ? 'original' : installGuideBackground.mode);
+      if (mode === 'transparent') return null;
+      if (mode === 'color') return normalizeEditableHex(installGuideBackground.color) || '#FFFFFF';
+      return stepCanvasBackground();
+    };
+
+    const handleInstallGuideOpen = () => {
+      if (stepAnimation.frames.length === 0) return;
+      setInstallGuideProgress(null);
+      setInstallGuideMode('zip');
+      setInstallGuideSource('auto');
+      setInstallGuideVideoFormat('mp4');
+      setInstallGuideVideoSpeed(INSTALL_GUIDE_VIDEO_SPEED_DEFAULT);
+      setInstallGuideCoverEnabled(false);
+      setInstallGuideCoverTime(0);
+      setInstallGuideCoverPreview(null);
+      setInstallGuideCoverPreviewBusy(false);
+      installGuideCoverPreviewSeqRef.current += 1;
+      if (installGuideCoverPreviewTimerRef.current) clearTimeout(installGuideCoverPreviewTimerRef.current);
+      installGuideCoverPreviewTimerRef.current = null;
+      installGuideCoverPreviewPromiseRef.current = null;
+      setInstallGuideMp4Supported(null);
+      setInstallGuideLocalMp4Supported(null);
+      setInstallGuideOpen(true);
+    };
+
+    const handleInstallGuideCoverToggle = (next) => {
+      if (installGuideBusy) return;
+      const enabled = next === true;
+      setInstallGuideCoverEnabled(enabled);
+      if (enabled) {
+        setInstallGuideCoverTime(Math.min(stepTotalDuration, Math.max(0, stepCurrentTime)));
+      } else {
+        setInstallGuideCoverPreview(null);
+        setInstallGuideCoverPreviewBusy(false);
+      }
+    };
+
+    const handleInstallGuideCoverTimeChange = (value) => {
+      if (installGuideBusy) return;
+      setInstallGuideCoverTime(Math.min(stepTotalDuration, Math.max(0, Number(value) || 0)));
+    };
+
+    const handleInstallGuideCoverUseCurrent = () => {
+      if (installGuideBusy) return;
+      setInstallGuideCoverEnabled(true);
+      setInstallGuideCoverTime(Math.min(stepTotalDuration, Math.max(0, stepCurrentTime)));
+    };
+
+    const handleInstallGuideClose = () => {
+      if (installGuideBusy) return;
+      setInstallGuideOpen(false);
+    };
+
+    const handleInstallGuideCancel = () => {
+      if (installGuideBusy) {
+        if (installGuideAbortRef.current) installGuideAbortRef.current.abort();
+      } else {
+        setInstallGuideOpen(false);
+      }
+    };
+
+    const handleInstallGuideRun = async () => {
+      if (installGuideBusy) return;
+      if (!viewfinderVisible || !viewfinderRect || stepAnimation.frames.length === 0) return;
+      if (installGuideMode !== 'video' && installGuideSource === 'photos' && stepPhotos.length === 0) return;
+      if (installGuideMode === 'video' && installGuideVideoFormat === 'mp4' && installGuideMp4Supported === false && installGuideLocalMp4Supported === false) return;
+      if (stepPlaying) stopStepPlayback(true);
+      const previousTime = Math.min(stepTotalDuration, Math.max(0, stepTimeRef.current));
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const timing = stepFrameTimes(animation);
+      const labels = stepNumberLabels(animation);
+      const compiled = buildStepTimeline(animation, stateNow);
+      const rect = { left: viewfinderRect.left, top: viewfinderRect.top, width: viewfinderRect.width, height: viewfinderRect.height };
+      const canvasEl = containerRef.current;
+      const background = resolveInstallGuideBackground();
+      const promptInfo = buildStepPromptInfo(animation, labels);
+      const rawBase = String(projectName || translate('project.untitled') || 'foldemore');
+      const base = rawBase.replace(/[\\/:*?"<>|]+/g, '-').trim().slice(0, 80) || 'foldemore';
+      const suffix = translate('steps.guideFilename');
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      installGuideAbortRef.current = controller;
+      const onProgress = (progress) => {
+        setInstallGuideProgress({
+          done: Number(progress && progress.done) || 0,
+          total: Number(progress && progress.total) || 0,
+          phase: progress && progress.phase ? String(progress.phase) : '',
+        });
+      };
+      setInstallGuideBusy(true);
+      setInstallGuideProgress({ done: 0, total: 0 });
+      setStatus(translate('steps.guideGenerating'));
+      try {
+        // 封面预览可能还在防抖等待/走 captureMode；导出前取消定时器并等它结束，避免两次取帧交错。
+        if (installGuideCoverPreviewTimerRef.current) {
+          clearTimeout(installGuideCoverPreviewTimerRef.current);
+          installGuideCoverPreviewTimerRef.current = null;
+        }
+        installGuideCoverPreviewSeqRef.current += 1;
+        if (installGuideCoverPreviewPromiseRef.current) {
+          try { await installGuideCoverPreviewPromiseRef.current; } catch { /* 忽略预览失败 */ }
+        }
+        const scene = sceneRef.current;
+        if (!scene || typeof scene.setCaptureMode !== 'function' || typeof scene.captureFrame !== 'function') {
+          throw new Error(translate('steps.guideUnavailable'));
+        }
+        scene.setCaptureMode(true);
+        const common = {
+          scene,
+          timeline: compiled,
+          rect,
+          background,
+          prompt: promptInfo,
+          signal: controller ? controller.signal : undefined,
+          onProgress,
+          coverTime: installGuideMode === 'video' && installGuideCoverEnabled
+            ? Math.min(stepTotalDuration, Math.max(0, Number(installGuideCoverTime) || 0))
+            : null,
+        };
+        let result;
+        if (installGuideMode === 'video') {
+          const videoFormat = installGuideVideoFormat === 'webm' ? 'webm' : 'mp4';
+          const speed = normalizeInstallGuideVideoSpeed(installGuideVideoSpeed);
+          const videoBase = base + '-' + suffix;
+          if (videoFormat === 'webm') {
+            result = await exportInstallGuideVideo({
+              ...common,
+              format: 'webm',
+              speed,
+              duration: timing.total,
+              fps: INSTALL_GUIDE_VIDEO_FPS,
+              filename: videoBase + '.webm',
+            });
+          } else {
+            let browserMp4 = installGuideMp4Supported;
+            if (browserMp4 === null) {
+              const width = Math.max(2, Math.round(rect.width));
+              const height = Math.max(2, Math.round(rect.height));
+              browserMp4 = await supportsInstallGuideMp4(width, height, INSTALL_GUIDE_VIDEO_FPS);
+            }
+            let localMp4 = installGuideLocalMp4Supported;
+            if (localMp4 === null) localMp4 = await supportsLocalMp4Transcode().catch(() => false);
+            const runLocalFallback = async () => {
+              const webm = await exportInstallGuideVideo({
+                ...common,
+                format: 'webm',
+                speed,
+                duration: timing.total,
+                fps: INSTALL_GUIDE_VIDEO_FPS,
+                filename: videoBase + '.webm',
+              });
+              return await transcodeVideoBlobToMp4(webm.blob, {
+                signal: controller ? controller.signal : undefined,
+                onProgress,
+                filename: videoBase + '.mp4',
+                frameCount: webm.frameCount,
+                width: webm.width,
+                height: webm.height,
+                fps: webm.fps,
+                duration: webm.duration,
+                sourceDuration: webm.sourceDuration,
+                speed: webm.speed,
+              });
+            };
+            if (browserMp4 === true) {
+              try {
+                result = await exportInstallGuideVideo({
+                  ...common,
+                  format: 'mp4',
+                  speed,
+                  duration: timing.total,
+                  fps: INSTALL_GUIDE_VIDEO_FPS,
+                  filename: videoBase + '.mp4',
+                });
+              } catch (error) {
+                if (!localMp4 || (error && error.name === 'AbortError')) throw error;
+                result = await runLocalFallback();
+              }
+            } else if (localMp4) {
+              result = await runLocalFallback();
+            } else {
+              throw new Error(translate('steps.guideVideoMp4Unavailable'));
+            }
+          }
+        } else {
+          let items = [];
+          if (installGuideSource === 'photos' && stepPhotos.length > 0) {
+            items = stepPhotos.map((photo, index) => ({
+              time: Math.min(timing.total, Math.max(0, Number(photo.time) || 0)),
+              name: 'photo-' + String(index + 1).padStart(2, '0'),
+            }));
+          } else {
+            const intervals = stepCardIntervals(animation);
+            intervals.forEach((interval, index) => {
+              const label = labels[index] || String(index + 1);
+              const mid = interval.start + (interval.end - interval.start) / 2;
+              items.push({ time: mid, name: label + '-50' });
+              items.push({ time: interval.end, name: label + '-100' });
+            });
+          }
+          if (installGuideMode === 'pdf') {
+            result = await exportInstallGuidePdf({
+              ...common,
+              items,
+              filename: base + '-' + suffix + '.pdf',
+            });
+          } else {
+            result = await exportInstallGuideZip({
+              ...common,
+              items,
+              filename: base + '-' + suffix + '.zip',
+            });
+          }
+        }
+        const url = URL.createObjectURL(result.blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = result.filename || base + '-' + suffix;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        const done = translate('steps.guideDone');
+        setStatus(done);
+        runAction(store, () => store.actions.setToast(done));
+        setInstallGuideOpen(false);
+      } catch (error) {
+        if (error && error.name === 'AbortError') {
+          setStatus(translate('steps.guideCancelled'));
+        } else {
+          const message = error && error.message ? String(error.message) : String(error || '');
+          const text = translate('steps.guideFailed', { message });
+          setStatus(text);
+          runAction(store, () => store.actions.setToast(text));
+        }
+      } finally {
+        try {
+          const scene = sceneRef.current;
+          if (scene && typeof scene.setCaptureMode === 'function') scene.setCaptureMode(false);
+          if (scene && typeof scene.showTimelineFrame === 'function') {
+            scene.showTimelineFrame(compiled, Math.min(timing.total, previousTime));
+          }
+          if (scene && typeof scene.requestRender === 'function') scene.requestRender();
+        } catch { /* 忽略 */ }
+        installGuideAbortRef.current = null;
+        setInstallGuideProgress(null);
+        setInstallGuideBusy(false);
+        // 导出过程中逐帧改了场景时间；等本轮 React 状态落定后，再按当前工作区
+        // 的 store/stepAnimation/stepTime 强制刷新一次，避免残留截图末帧的姿态。
+        scheduleStepScrubReleaseRefresh();
+      }
+    };
+
+    const renderInstallGuideStillAt = async (time, backgroundValue) => {
+      const scene = sceneRef.current;
+      if (!scene || !viewfinderRect || typeof scene.captureFrame !== 'function') return null;
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const timing = stepFrameTimes(animation);
+      const labels = stepNumberLabels(animation);
+      const compiled = buildStepTimeline(animation, stateNow);
+      const at = Math.min(timing.total, Math.max(0, Number(time) || 0));
+      const rect = { ...viewfinderRect };
+      const background = backgroundValue === undefined ? stepCanvasBackground() : backgroundValue;
+      const promptInfo = buildStepPromptInfo(animation, labels);
+      const restoreTime = Math.min(stepTotalDuration, Math.max(0, stepTimeRef.current));
+      let captureMode = false;
+      try {
+        if (typeof scene.setCaptureMode === 'function') {
+          scene.setCaptureMode(true);
+          captureMode = true;
+        }
+        return await captureInstallGuideFrame({
+          scene,
+          timeline: compiled,
+          rect,
+          time: at,
+          background,
+          prompt: promptInfo,
+        });
+      } finally {
+        try {
+          if (captureMode && typeof scene.setCaptureMode === 'function') scene.setCaptureMode(false);
+          const restoreTimeline = buildStepTimeline(
+            normalizeStepAnimation((store.get() || {}).stepAnimation, store.get() || {}),
+            store.get() || {},
+          );
+          scene.showTimelineFrame(restoreTimeline, restoreTime);
+          if (typeof scene.requestRender === 'function') scene.requestRender();
+        } catch { /* 忽略恢复失败 */ }
+      }
+    };
+
+    const renderStepPhotoAt = async (time) => renderInstallGuideStillAt(time, stepCanvasBackground());
+
+    const handleStepPhotoCapture = async () => {
+      if (stepPhotoBusy || stepPlaying || !viewfinderVisible || !viewfinderRect || stepAnimation.frames.length === 0) return;
+      const at = Math.min(stepTotalDuration, Math.max(0, stepTimeRef.current));
+      setStepPhotoBusy(true);
+      try {
+        const canvas = await renderStepPhotoAt(at);
+        if (!canvas) throw new Error(translate('steps.photoFailed'));
+        const tw = Math.min(160, canvas.width);
+        const th = Math.max(1, Math.round(canvas.height * (tw / Math.max(1, canvas.width))));
+        const thumb = document.createElement('canvas');
+        thumb.width = tw;
+        thumb.height = th;
+        const tctx = thumb.getContext('2d');
+        if (!tctx) throw new Error(translate('steps.photoFailed'));
+        tctx.drawImage(canvas, 0, 0, tw, th);
+        const thumbnail = thumb.toDataURL('image/jpeg', 0.72);
+        const id = 'photo-' + Date.now().toString(36) + '-' + (++stepPhotoIdRef.current);
+        setStepPhotos((previous) => [...previous, { id, time: at, thumbnail }]);
+        const done = translate('steps.photoTaken', { count: String(stepPhotos.length + 1) });
+        setStatus(done);
+        runAction(store, () => store.actions.setToast(done));
+      } catch (error) {
+        const message = error && error.message ? String(error.message) : String(error || '');
+        const text = translate('steps.photoFailed') + (message ? '：' + message : '');
+        setStatus(text);
+        runAction(store, () => store.actions.setToast(text));
+      } finally {
+        setStepPhotoBusy(false);
+      }
+    };
+
+    const handleStepPhotoOpen = async (photo) => {
+      if (stepPhotoBusy || stepPlaying || !photo) return;
+      setStepPhotoBusy(true);
+      try {
+        const canvas = await renderStepPhotoAt(photo.time);
+        if (!canvas) throw new Error(translate('steps.photoFailed'));
+        const index = Math.max(0, stepPhotos.findIndex((item) => item.id === photo.id));
+        const filename = 'photo-' + String(index + 1).padStart(2, '0') + '.png';
+        setStepPhotoPreview({ photoId: photo.id, time: photo.time, dataUrl: canvas.toDataURL('image/png'), filename });
+      } catch (error) {
+        const message = error && error.message ? String(error.message) : String(error || '');
+        const text = translate('steps.photoFailed') + (message ? '：' + message : '');
+        setStatus(text);
+        runAction(store, () => store.actions.setToast(text));
+      } finally {
+        setStepPhotoBusy(false);
+      }
+    };
+
+    const handleStepPhotoDownload = () => {
+      if (!stepPhotoPreview) return;
+      const link = document.createElement('a');
+      link.href = stepPhotoPreview.dataUrl;
+      link.download = stepPhotoPreview.filename || 'photo.png';
+      link.click();
+    };
+
+    const handleStepPhotoRemove = (id) => {
+      setStepPhotos((previous) => previous.filter((photo) => photo.id !== id));
+      setStepPhotoPreview((previous) => (previous && previous.photoId === id ? null : previous));
+    };
+
+    const handleStepPhotoClearRequest = () => {
+      if (stepPhotos.length === 0) return;
+      setStepPhotoClearConfirm(true);
+    };
+
+    const handleStepPhotoClearConfirm = () => {
+      setStepPhotos([]);
+      setStepPhotoPreview(null);
+      setStepPhotoClearConfirm(false);
+    };
+
+    const handleStepPhotoClearCancel = () => setStepPhotoClearConfirm(false);
+
+    const stepPhotoDropSlotAt = (event) => {
+      const row = event.currentTarget;
+      const list = row && typeof row.closest === 'function' ? row.closest('.pfd-step-photo-list') : null;
+      if (!list) return null;
+      const rows = Array.from(list.querySelectorAll('.pfd-step-photo-item'));
+      for (let i = 0; i < rows.length; i += 1) {
+        const rect = rows[i].getBoundingClientRect();
+        if (event.clientY < rect.top + rect.height / 2) return i;
+      }
+      return rows.length;
+    };
+
+    const handleStepPhotoPointerDown = (event, index) => {
+      if (event.button !== undefined && event.button !== 0) return;
+      if (event.target && typeof event.target.closest === 'function' && event.target.closest('button, input, select, textarea, a')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      stepPhotoDragRef.current = {
+        pointerId: event.pointerId,
+        index,
+        startY: event.clientY,
+        moved: false,
+      };
+      stepPhotoDropRef.current = null;
+      try {
+        if (typeof event.currentTarget.setPointerCapture === 'function') {
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }
+      } catch { /* 忽略 */ }
+    };
+
+    const handleStepPhotoPointerMove = (event) => {
+      const drag = stepPhotoDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      if (!drag.moved) {
+        if (Math.abs(event.clientY - drag.startY) < 4) return;
+        drag.moved = true;
+        setStepPhotoDragIndex(drag.index);
+        setStepPhotoDropIndex(drag.index);
+      }
+      const slot = stepPhotoDropSlotAt(event);
+      if (slot === null || stepPhotoDropRef.current === slot) return;
+      stepPhotoDropRef.current = slot;
+      setStepPhotoDropIndex(slot);
+    };
+
+    const handleStepPhotoPointerUp = (event) => {
+      const drag = stepPhotoDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      if (drag.moved) {
+        const from = drag.index;
+        const slot = stepPhotoDropRef.current === null ? from : stepPhotoDropRef.current;
+        setStepPhotos((previous) => {
+          if (from < 0 || from >= previous.length) return previous;
+          let to = slot;
+          if (from < to) to -= 1;
+          if (to < 0) to = 0;
+          if (to >= previous.length) to = previous.length - 1;
+          if (to === from) return previous;
+          const next = previous.slice();
+          const [moved] = next.splice(from, 1);
+          next.splice(to, 0, moved);
+          return next;
+        });
+      }
+      stepPhotoDragRef.current = null;
+      stepPhotoDropRef.current = null;
+      setStepPhotoDragIndex(null);
+      setStepPhotoDropIndex(null);
+      try {
+        if (event.currentTarget.hasPointerCapture && event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch { /* 忽略 */ }
+    };
+
+    const handleStepPhotoPointerCancel = (event) => {
+      const drag = stepPhotoDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      stepPhotoDragRef.current = null;
+      stepPhotoDropRef.current = null;
+      setStepPhotoDragIndex(null);
+      setStepPhotoDropIndex(null);
+    };
+
+    React.useEffect(() => {
+      const scene = sceneRef.current;
+      if (!scene || typeof scene.setStageRootIds !== 'function') return;
+      scene.setStageRootIds(isStepsMode ? stepStageIds : null);
+      if (isStepsMode && typeof scene.showTimelineFrame === 'function') {
+        try { scene.showTimelineFrame(stepTimeline, stepTimeRef.current); } catch { /* 忽略 */ }
+      }
+    }, [isStepsMode, stepStageIds]);
+
+    // 步骤工作区：选中零件所在装配组不在当前舞台时，清掉选择，避免隐藏零件残留手柄/骨架。
+    React.useEffect(() => {
+      if (!isStepsMode || stepPlaying || !selectedPartId) return;
+      const rootId = rootPartIdOf(parts, selectedPartId);
+      if (!rootId || !stepStageIds.includes(rootId)) {
+        runAction(store, () => store.actions.selectPart(null));
+      }
+    }, [isStepsMode, stepPlaying, selectedPartId, stepStageIds, parts]);
+
+    React.useEffect(() => {
+      const saved = readUiJson(currentProjectId, 'stepMinimap');
+      setStepMinimapRect(normalizeStepMinimapRect(saved));
+      setStepMinimapCollapsed(!!(saved && saved.collapsed));
+      setStepMinimapView({ zoom: 1, x: 0, y: 0 });
+    }, [currentProjectId]);
+
+    React.useEffect(() => {
+      writeUiPref(currentProjectId, 'stepMinimap', JSON.stringify({
+        ...stepMinimapRect,
+        collapsed: stepMinimapCollapsed,
+      }));
+    }, [currentProjectId, stepMinimapRect, stepMinimapCollapsed]);
+
+    React.useEffect(() => {
+      if (!isStepsMode) return;
+      const width = Math.max(STEP_MINIMAP_MIN_WIDTH, leftPanelWidth - 16);
+      setStepMinimapRect((previous) => (Math.abs(previous.width - width) < 0.5 ? previous : { ...previous, width }));
+    }, [isStepsMode, leftPanelWidth]);
+
+    React.useEffect(() => {
+      if (isStepsMode) {
+        // 切换回步骤模式时恢复工作现场：保留播放头、步骤选择和舞台集合，
+        // 只重新把当前时间/舞台应用回场景；不触发“更新当前步骤”确认。
+        stepPoseSignatureRef.current = null;
+        const scene = sceneRef.current;
+        if (scene && typeof scene.showTimelineFrame === 'function') {
+          try { scene.showTimelineFrame(stepTimeline, stepTimeRef.current); } catch { /* 忽略 */ }
+        }
+        return;
+      }
+      if (stepPlaying) stopStepPlayback(true);
+      setStepClearConfirmOpen(false);
+      setStepRemoveGroupConfirm(null);
+      setStepPosePrompt(null);
+      setStepMoveWarning(null);
+      stepPosePendingPromptRef.current = null;
+      stepPosePointerDownRef.current = false;
+    }, [isStepsMode]);
+
+    React.useEffect(() => {
+      if (!isStepsMode) return;
+      const el = stepScrollRef.current;
+      if (el) el.scrollLeft = el.scrollWidth;
+    }, [isStepsMode, stepAnimation.frames.length]);
+
+    React.useEffect(() => {
+      if (!isStepsMode) return undefined;
+      const el = stepScrollRef.current;
+      if (!el) return undefined;
+      const update = () => setStepTrackWidth(Math.round(el.clientWidth || 0));
+      update();
+      let observer = null;
+      if (typeof ResizeObserver === 'function') {
+        observer = new ResizeObserver(update);
+        observer.observe(el);
+      }
+      if (typeof window !== 'undefined') window.addEventListener('resize', update);
+      return () => {
+        if (observer) observer.disconnect();
+        if (typeof window !== 'undefined') window.removeEventListener('resize', update);
+      };
+    }, [isStepsMode, timelineHeight]);
+
+    // 选中的步骤始终可编辑：当前姿态/舞台变化会自动回写到该步骤。
+    React.useEffect(() => {
+      if (!isStepsMode || stepPlaying || !stepSelectedFrameId) return;
+      const stateNow = store.get() || {};
+      const animation = normalizeStepAnimation(stateNow.stepAnimation, stateNow);
+      const index = animation.frames.findIndex((frame) => frame.id === stepSelectedFrameId);
+      if (index < 0) return;
+      const previous = animation.frames[index];
+      const captured = captureStepFrame(stateNow, stepStageIds, {
+        id: previous.id,
+        kind: previous.kind,
+        name: previous.name,
+        rootId: previous.rootId,
+        partId: previous.partId,
+      });
+      if (stepFramePosesEqual(previous, captured)) return;
+      const baseDelta = compactStepAnimation(animation, stateNow);
+      const effective = expandStepAnimation(baseDelta, stateNow);
+      const previousEffective = index > 0 ? effective.frames[index - 1] || null : null;
+      const delta = captureStepDelta(stateNow, previousEffective, stepStageIds, {
+        id: previous.id,
+        kind: previous.kind,
+        name: previous.name,
+        rootId: previous.rootId,
+        partId: previous.partId,
+      });
+      const deltaFrames = baseDelta.frames.slice();
+      deltaFrames[index] = delta;
+      const next = expandStepAnimation({ ...baseDelta, frames: deltaFrames }, stateNow);
+      runAction(store, () => store.actions.updateStepAnimationLive(next));
+    }, [isStepsMode, stepPlaying, stepSelectedFrameId, stepStageIds, stepPoseSignature]);
+
+    // 没有选中步骤卡片时，用户改动了零件姿态：先询问是否更新当前步骤（可放弃仅作预览）。
+    // 拖动滑条/手柄期间先挂起，等 pointerup（操作完成）后再弹确认，避免拖到一半被弹窗打断。
+    React.useEffect(() => {
+      const previous = stepPoseSignatureRef.current;
+      stepPoseSignatureRef.current = isStepsMode ? stepPoseOnlySignature : null;
+      if (!isStepsMode || previous === null || previous === stepPoseOnlySignature) return;
+      if (stepPlaying || stepSelectedFrameId) {
+        stepPosePendingPromptRef.current = null;
+        return;
+      }
+      if (stepAnimation.frames.length === 0 || stepCurrentCardIndex < 0) return;
+      const pending = {
+        index: stepCurrentCardIndex,
+        label: stepCardLabels[stepCurrentCardIndex] || String(stepCurrentCardIndex + 1),
+      };
+      if (stepPosePointerDownRef.current) {
+        stepPosePendingPromptRef.current = pending;
+      } else {
+        setStepPosePrompt(pending);
+      }
+    }, [isStepsMode, stepPlaying, stepSelectedFrameId, stepPoseOnlySignature, stepCurrentCardIndex, stepAnimation.frames.length]);
+
+    React.useEffect(() => {
+      if (typeof window === 'undefined') return undefined;
+      const onPointerDown = () => { stepPosePointerDownRef.current = true; };
+      const flush = () => {
+        stepPosePointerDownRef.current = false;
+        const pending = stepPosePendingPromptRef.current;
+        if (!pending) return;
+        stepPosePendingPromptRef.current = null;
+        if (isStepsMode && !stepPlaying && !stepSelectedFrameId) setStepPosePrompt(pending);
+      };
+      const onPointerCancel = () => {
+        stepPosePointerDownRef.current = false;
+        stepPosePendingPromptRef.current = null;
+      };
+      window.addEventListener('pointerdown', onPointerDown, true);
+      window.addEventListener('pointerup', flush, true);
+      window.addEventListener('pointercancel', onPointerCancel, true);
+      return () => {
+        window.removeEventListener('pointerdown', onPointerDown, true);
+        window.removeEventListener('pointerup', flush, true);
+        window.removeEventListener('pointercancel', onPointerCancel, true);
+      };
+    }, [isStepsMode, stepPlaying, stepSelectedFrameId]);
 
     const setTimelineInteractionLayers = (active) => {
       const scene = sceneRef.current;
@@ -4735,6 +7550,10 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     };
 
     const clearAlignFaces = () => {
+      alignTokenRef.current += 1;
+      alignSessionRef.current = null;
+      alignAnimatingRef.current = false;
+      setAlignAnimating(false);
       alignFirstFaceRef.current = null;
       setAlignFirstFace((prev) => (prev ? null : prev));
       setAlignSecondFace((prev) => (prev ? null : prev));
@@ -4800,9 +7619,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       }
       alignAnimatingRef.current = true;
       setAlignAnimating(true);
+      const session = alignSessionRef.current;
+      const token = ++alignTokenRef.current;
       const commit = () => {
+        if (token !== alignTokenRef.current) return;
         const entries = Object.entries(freeMatrices).map(([partId, matrix]) => ({ partId, matrix }));
         runAction(store, () => store.actions.setPartsFreeMatrices(entries));
+        if (session && alignSessionRef.current === session) session.historyCommitted = true;
         setStatus(message);
         alignAnimatingRef.current = false;
         setAlignAnimating(false);
@@ -4825,14 +7648,61 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       }
     };
 
+    /** 选项切换：从配对前基准姿态重算，立即写入；同一对齐 session 只记一次撤销。 */
+    const applyAlignSessionOptions = (center, normalMode) => {
+      const session = alignSessionRef.current;
+      if (!session) return;
+      const base = computeFaceMating(session.baseSnapshot, session.first, session.second, {
+        center,
+        normal: normalMode,
+      });
+      if (!base || !base.ok) {
+        setAlignAnimating(false);
+        return;
+      }
+      const result = withMovingRoots(session.baseSnapshot, base, { rootIds: session.movingRootIds });
+      if (!result || !result.ok || !result.freeMatrices) {
+        setAlignAnimating(false);
+        return;
+      }
+      alignTokenRef.current += 1;
+      alignAnimatingRef.current = false;
+      setAlignAnimating(false);
+      const activeScene = sceneRef.current;
+      if (activeScene && typeof activeScene.cancelSnapshotAnimation === 'function') {
+        try { activeScene.cancelSnapshotAnimation(); } catch { /* 忽略 */ }
+      }
+      const entries = Object.entries(result.freeMatrices).map(([partId, matrix]) => ({ partId, matrix }));
+      if (session.historyCommitted) {
+        runAction(store, () => store.actions.setPartsFreeMatrices(entries, { history: false }));
+      } else {
+        runAction(store, () => store.actions.setPartsFreeMatrices(entries));
+        session.historyCommitted = true;
+      }
+    };
+
+    const handleAlignCenterChange = (checked) => {
+      setAlignCenter(checked);
+      applyAlignSessionOptions(checked, alignNormalMode);
+    };
+
+    const handleAlignNormalChange = (checked) => {
+      const next = checked ? 'same' : 'opposite';
+      setAlignNormalMode(next);
+      applyAlignSessionOptions(alignCenter, next);
+    };
+
     const exitAlign = () => {
       setAlignActive(false);
-      if (alignAnimatingRef.current) return;
+      const activeScene = sceneRef.current;
+      if (activeScene && typeof activeScene.cancelSnapshotAnimation === 'function') {
+        try { activeScene.cancelSnapshotAnimation(); } catch { /* 忽略 */ }
+      }
       clearAlignFaces();
     };
 
     const handleFacePick = (face) => {
-      if (!faceAlignActive || alignAnimatingRef.current) return;
+      if (!faceAlignActive) return;
       if (!face || typeof face.partId !== 'string') {
         // 对齐模式下点空白：无论是否已选第一个面，都直接退出对齐模式。
         exitAlign();
@@ -4842,6 +7712,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       const first = alignFirstFaceRef.current;
       if (!first) {
         alignFirstFaceRef.current = face;
+        alignSessionRef.current = null;
         setAlignFirstFace(face);
         setAlignSecondFace((prev) => (prev ? null : prev));
         setStatus(translate('align.firstPicked', { face: alignFaceText(face) }));
@@ -4852,6 +7723,10 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         setStatus(translate('status.ready'));
         return;
       }
+      const sameAsCurrentSecond = alignSecondFace
+        && alignSecondFace.partId === face.partId
+        && alignSecondFace.face === face.face;
+      if (sameAsCurrentSecond) return;
       if (timelinePlaying) stopTimelinePlayback(true);
       const snapshotNow = store.get() || {};
       const firstRoot = rootPartIdOf(snapshotNow.parts || {}, first.partId);
@@ -4865,7 +7740,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         setStatus(translate(moving.error === 'target-selected' ? 'align.targetSelected' : 'align.error'));
         return;
       }
-      const base = computeFaceMating(snapshotNow, first, face);
+      const base = computeFaceMating(snapshotNow, first, face, { center: alignCenter, normal: alignNormalMode });
       if (!base || !base.ok) {
         setStatus(translate('align.error'));
         return;
@@ -4875,11 +7750,18 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         setStatus(translate('align.error'));
         return;
       }
+      // 保留 A/B 选项；以后点新面只替换目标 B，选项切换从这次基准姿态重算。
+      alignSessionRef.current = {
+        first,
+        second: face,
+        baseSnapshot: snapshotNow,
+        movingRootIds: moving.rootIds,
+        historyCommitted: false,
+      };
       setAlignSecondFace(face);
       startAlignAnimation(
         result,
         translate('align.mating', { first: alignFaceText(first), second: alignFaceText(face) }),
-        clearAlignFaces,
       );
     };
     alignFacePickRef.current = handleFacePick;
@@ -5159,7 +8041,12 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     };
 
     const handleReferenceUpload = () => {
-      handleImportClick();
+      setReferenceImportOpen(true);
+      setReferenceImportFile(null);
+      setReferenceImportError('');
+      setReferenceImportAuto(true);
+      setReferenceImportClear(true);
+      setReferenceImportPrecision(String(svgCurveSegments || 32));
     };
 
     /* ---- reference image (PNG/JPEG) editing ---- */
@@ -5178,21 +8065,15 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         return;
       }
       if (referenceEditActive) {
-        referenceDragRef.current = null;
-        referencePanRef.current = null;
+        // 右栏「调整」是显式开关：再次点击退出并恢复原置顶状态。
         runAction(store, () => store.actions.setReferenceEdit(false));
-        setPanel('parts');
         return;
       }
       // 参考图编辑期间退出所有 2D 拾取工具，避免透明拖动层与绘制/绑定工具混淆。
       if (mode !== 'select') runAction(store, () => store.actions.setMode('select'));
       runAction(store, () => store.actions.setReferenceEdit(true));
       setPanel('reference');
-      setStatus(translate('reference.editHint'));
-    };
-
-    const handleOptimizeGuides = () => {
-      runAction(store, () => store.actions.optimizeGuideLayer());
+      setStatus(translate('reference.adjustHint'));
     };
 
     const handleReferenceTransform = (transform) => {
@@ -5385,8 +8266,8 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                     });
                   },
                 },
-                h('span', { className: 'pfd-file-menu-project-name' }, project.name || '本地项目'),
-                h('span', { className: 'pfd-file-menu-project-meta' }, 'r' + project.revision + ' · ' + formatProjectWhen(project)),
+                h('span', { className: 'pfd-file-menu-project-name' }, project.name || translate('project.local')),
+                h('span', { className: 'pfd-file-menu-project-meta' }, 'r' + project.revision + ' · ' + formatProjectWhen(project, locale)),
               ),
             )),
             !singleProjectMode && storageProjects.length > 0
@@ -5516,6 +8397,18 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         h(
           'button',
           {
+            key: 'tab-steps',
+            type: 'button',
+            role: 'tab',
+            className: 'pfd-tab' + (workspace === 'steps' ? ' pfd-tab--active' : ''),
+            'aria-selected': workspace === 'steps' ? 'true' : 'false',
+            onClick: () => switchWorkspace('steps'),
+          },
+          translate('workspace.steps'),
+        ),
+        h(
+          'button',
+          {
             key: 'tab-animation',
             type: 'button',
             role: 'tab',
@@ -5541,7 +8434,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             'aria-label': translate('file.renameHint'),
             onClick: handleStartRenameProject,
           },
-          translate('file.currentProject', { name: projectName || '未命名项目' }),
+          translate('file.currentProject', { name: projectName || translate('project.untitled') }),
         ),
       ),
       h(
@@ -5570,7 +8463,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         accept: '.svg,image/svg+xml,.png,image/png,.jpg,.jpeg,image/jpeg',
         tabIndex: -1,
         'aria-hidden': 'true',
-        onChange: handleFileChange,
+        onChange: handleReferenceImportFileChange,
       }),
     );
 
@@ -5687,8 +8580,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         parentId
           ? h(
               'span',
-              { className: 'pfd-tree-parent', title: translate('tree.parent', { name: nameOf(parentId) }) },
-              '\u21b3 ' + nameOf(parentId),
+              {
+                className: 'pfd-tree-parent' + (part.linkKind === 'follow' ? ' pfd-tree-follow' : ''),
+                title: part.linkKind === 'follow'
+                  ? translate('tree.followTitle', { name: nameOf(parentId) })
+                  : translate('tree.parent', { name: nameOf(parentId) }),
+              },
+              (part.linkKind === 'follow' ? '\u21dd ' : '\u21b3 ') + nameOf(parentId),
             )
           : null,
         isolated
@@ -5739,7 +8637,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       title: multiSelect ? translate('selection.multiOn') : translate('selection.multiOff'),
     });
 
-    const leftSidebar = h(
+    const leftSidebar = isStepsMode ? null : h(
       'aside',
       { className: 'pfd-sidebar pfd-sidebar--left', style: { '--pfd-left-width': leftPanelWidth + 'px' } },
       h(
@@ -5889,6 +8787,16 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           'div',
           { className: 'pfd-tool-rail', role: 'toolbar', 'aria-label': translate('tool.group') },
           h(ToolButton, {
+            key: 'rail-select',
+            className: 'pfd-rail-btn',
+            icon: h(SelectIcon, { size: 18 }),
+            label: translate('tool.select'),
+            title: translate('tool.selectHint'),
+            ...railTooltipProps(translate('tool.selectHint')),
+            active: mode === 'select' && !referenceEditActive,
+            onClick: handleSelectTool,
+          }),
+          h(ToolButton, {
             key: 'rail-draw',
             className: 'pfd-rail-btn',
             icon: h(DrawIcon, { size: 18 }),
@@ -5896,6 +8804,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             title: selectedPartIds.length > 1
               ? translate('draw.multiDisabled')
               : translate('tool.draw') + ' · ' + translate('draw.sub.' + activeDrawSubTool),
+            ...railTooltipProps(selectedPartIds.length > 1
+              ? translate('draw.multiDisabled')
+              : translate('tool.draw') + ' · ' + translate('draw.sub.' + activeDrawSubTool)),
             active: drawToolActive,
             disabled: selectedPartIds.length > 1,
             onClick: () => {
@@ -5904,12 +8815,35 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                 return;
               }
               if (drawToolActive) {
-                setMode('select');
+                // 工具已激活：重复点击不再退出，用「选择」或 Esc 退出。
+                setPanel('draw');
                 return;
               }
               setMode(selectedPartIds.length === 1 ? 'edit' : sketchMode);
               setPanel('draw');
             },
+          }),
+          h(ToolButton, {
+            key: 'rail-assemble',
+            className: 'pfd-rail-btn',
+            icon: h(AssembleIcon, { size: 18 }),
+            label: translate('tool.assemble'),
+            title: translate('assemble.hint'),
+            ...railTooltipProps(translate('assemble.hint')),
+            active: mode === 'assemble',
+            disabled: selectedPartIds.length > 1,
+            onClick: handleAssembleTool,
+          }),
+          h(ToolButton, {
+            key: 'rail-follow',
+            className: 'pfd-rail-btn',
+            icon: h(FollowIcon, { size: 18 }),
+            label: translate('tool.follow'),
+            title: view !== '2d' ? translate('follow.bind2dOnly') : translate('follow.hint'),
+            ...railTooltipProps(view !== '2d' ? translate('follow.bind2dOnly') : translate('follow.hint')),
+            active: mode === 'followTarget',
+            disabled: view !== '2d',
+            onClick: handleFollowTool,
           }),
           h('div', { key: 'rail-sep', className: 'pfd-tool-rail-divider', 'aria-hidden': 'true' }),
           h(ToolButton, {
@@ -5917,8 +8851,10 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             className: 'pfd-rail-btn',
             icon: h(CalibrateIcon, { size: 18 }),
             label: translate('tool.calibrate'),
-            title: translate('calibration.hint'),
+            title: view !== '2d' ? translate('tool.2dOnly') : translate('calibration.hint'),
+            ...railTooltipProps(view !== '2d' ? translate('tool.2dOnly') : translate('calibration.hint')),
             active: mode === 'calibrate',
+            disabled: view !== '2d',
             onClick: handleCalibrationTool,
           }),
           h(ToolButton, {
@@ -5926,8 +8862,10 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             className: 'pfd-rail-btn',
             icon: h(MeasureIcon, { size: 18 }),
             label: translate('tool.measure'),
-            title: translate('tool.measureHint'),
+            title: view !== '2d' ? translate('tool.2dOnly') : translate('tool.measureHint'),
+            ...railTooltipProps(view !== '2d' ? translate('tool.2dOnly') : translate('tool.measureHint')),
             active: mode === 'measure',
+            disabled: view !== '2d',
             onClick: handleMeasureTool,
           }),
           h(ToolButton, {
@@ -5936,10 +8874,307 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             icon: h(FitIcon, { size: 18 }),
             label: translate('tool.autoCanvas'),
             title: translate('tool.autoCanvasHint'),
+            ...railTooltipProps(translate('tool.autoCanvasHint')),
             onClick: fitSceneView,
           }),
         )
       : null;
+
+    /* ---- 步骤模式悬浮装配组小地图 ---- */
+    const renderStepMinimap = () => {
+      if (!isStepsMode) return null;
+      const width = Math.max(STEP_MINIMAP_MIN_WIDTH, stepMinimapRect.width);
+      const height = Math.max(60, stepMinimapRect.height - STEP_MINIMAP_HEADER_HEIGHT);
+      const bounds = stepMinimapGeometry.bounds;
+      const pad = 18;
+      const bw = bounds ? Math.max(1, bounds.maxX - bounds.minX) : 1;
+      const bh = bounds ? Math.max(1, bounds.maxY - bounds.minY) : 1;
+      const fitScale = bounds
+        ? Math.max(0.0001, Math.min((width - pad * 2) / bw, (height - pad * 2) / bh))
+        : 1;
+      const scale = fitScale * stepMinimapView.zoom;
+      const cx = bounds ? (bounds.minX + bounds.maxX) / 2 : 0;
+      const cy = bounds ? (bounds.minY + bounds.maxY) / 2 : 0;
+      const panX = stepMinimapView.x;
+      const panY = stepMinimapView.y;
+      const toScreenX = (x) => width / 2 + panX + (x - cx) * scale;
+      const toScreenY = (y) => height / 2 + panY + (y - cy) * scale;
+      return h(
+        'div',
+        {
+          className: 'pfd-step-minimap pfd-step-minimap--block' + (stepMinimapCollapsed ? ' pfd-step-minimap--collapsed' : ''),
+          style: { width: '100%', height: stepMinimapRect.height + 'px' },
+          onContextMenu: (event) => event.preventDefault(),
+        },
+        h('div', { className: 'pfd-step-minimap-head' },
+          h('button', {
+            type: 'button',
+            className: 'pfd-stack-head pfd-step-minimap-head-toggle',
+            onClick: () => setStepMinimapCollapsed((previous) => !previous),
+            title: translate(stepMinimapCollapsed ? 'steps.minimapExpand' : 'steps.minimapCollapse'),
+            'aria-expanded': stepMinimapCollapsed ? 'false' : 'true',
+          },
+            h(ChevronIcon, { size: 11, direction: stepMinimapCollapsed ? 'right' : 'down' }),
+            h('span', { className: 'pfd-stack-title' }, translate('steps.basket'))),
+          h(
+            'div',
+            { className: 'pfd-step-minimap-head-actions' },
+            h('button', {
+              type: 'button',
+              className: 'pfd-step-minimap-btn pfd-step-minimap-icon-btn',
+              onClick: handleStepMinimapFit,
+              title: translate('steps.minimapFitHint'),
+              'aria-label': translate('steps.minimapFit'),
+            }, h(FitIcon, { size: 14 })),
+          ),
+        ),
+        h(
+          'div',
+          {
+            className: 'pfd-step-minimap-body',
+            onPointerDown: handleStepMinimapPointerDown,
+            onPointerMove: handleStepMinimapPointerMove,
+            onPointerUp: handleStepMinimapPointerUp,
+            onPointerCancel: handleStepMinimapPointerCancel,
+            onWheel: handleStepMinimapWheel,
+          },
+          bounds
+            ? h(
+                'svg',
+                {
+                  className: 'pfd-step-minimap-svg',
+                  viewBox: '0 0 ' + width + ' ' + height,
+                  preserveAspectRatio: 'xMidYMid meet',
+                  role: 'group',
+                  'aria-label': translate('steps.basket'),
+                },
+                h('rect', {
+                  className: 'pfd-step-minimap-bg',
+                  x: 0,
+                  y: 0,
+                  width,
+                  height,
+                }),
+                h(
+                  'g',
+                  {
+                    transform:
+                      'translate(' + (width / 2 + panX) + ' ' + (height / 2 + panY) + ') ' +
+                      'scale(' + scale + ') ' +
+                      'translate(' + (-cx) + ' ' + (-cy) + ')',
+                  },
+                  stepMinimapGeometry.groups.map((group, index) => {
+                    const inStage = stepStageIds.includes(group.id);
+                    return h(
+                      'g',
+                      {
+                        key: 'step-minimap-group-' + group.id,
+                        'data-step-minimap-group': group.id,
+                        className: 'pfd-step-minimap-group' + (inStage ? ' pfd-step-minimap-group--in-stage' : ''),
+                        fill: STEP_MINIMAP_GROUP_FILLS[index % STEP_MINIMAP_GROUP_FILLS.length],
+                        stroke: '#1B254B',
+                        strokeWidth: 1,
+                        role: 'button',
+                        tabIndex: 0,
+                        'aria-pressed': inStage ? 'true' : 'false',
+                        'aria-label': nameOf(group.id),
+                        onKeyDown: (event) => {
+                          if (event.key !== 'Enter' && event.key !== ' ') return;
+                          event.preventDefault();
+                          if (!stepPlaying) handleStepToggleGroup(group.id);
+                        },
+                      },
+                      h('title', null, nameOf(group.id)),
+                      h('rect', {
+                        className: 'pfd-step-minimap-hit',
+                        x: group.minX,
+                        y: group.minY,
+                        width: Math.max(1, group.maxX - group.minX),
+                        height: Math.max(1, group.maxY - group.minY),
+                        fill: 'transparent',
+                        pointerEvents: 'all',
+                      }),
+                      h('path', {
+                        className: 'pfd-step-minimap-shape',
+                        d: group.path,
+                        fillRule: 'evenodd',
+                        vectorEffect: 'non-scaling-stroke',
+                      }),
+                    );
+                  }),
+                ),
+              )
+            : h('div', { className: 'pfd-step-empty' }, translate('steps.emptyBasket')),
+          bounds
+            ? h(
+                'div',
+                { className: 'pfd-step-minimap-labels', 'aria-hidden': 'true' },
+                stepMinimapGeometry.groups.map((group, index) => {
+                  const inStage = stepStageIds.includes(group.id);
+                  const sx = toScreenX(group.minX) + 3;
+                  const sy = toScreenY(group.minY) + 3;
+                  if (sx < -30 || sy < -16 || sx > width - 10 || sy > height - 10) return null;
+                  return h(
+                    'span',
+                    {
+                      key: 'step-minimap-label-' + group.id,
+                      className: 'pfd-step-minimap-label' + (inStage ? ' pfd-step-minimap-label--in-stage' : ''),
+                      style: { left: Math.max(3, Math.min(width - 36, sx)) + 'px', top: Math.max(3, Math.min(height - 18, sy)) + 'px' },
+                    },
+                    h('span', null, nameOf(group.id)),
+                    inStage
+                      ? h('em', null, translate('steps.inStage'))
+                      : null,
+                  );
+                }),
+              )
+            : null,
+          bounds
+            ? h(
+                'div',
+                { className: 'pfd-step-minimap-step-labels', 'aria-hidden': 'true' },
+                stepMinimapGeometry.groups.map((group) => {
+                  const label = stepEntryLabels[group.id];
+                  if (!label) return null;
+                  const sx = toScreenX((group.minX + group.maxX) / 2);
+                  const sy = toScreenY((group.minY + group.maxY) / 2);
+                  if (sx < 0 || sy < 0 || sx > width || sy > height) return null;
+                  return h(
+                    'span',
+                    {
+                      key: 'step-minimap-step-label-' + group.id,
+                      className: 'pfd-step-minimap-step-number',
+                      style: { left: sx + 'px', top: sy + 'px' },
+                    },
+                    label,
+                  );
+                }),
+              )
+            : null,
+        ),
+        h('div', {
+          className: 'pfd-step-minimap-resize',
+          role: 'presentation',
+          onPointerDown: handleStepMinimapResizePointerDown,
+          onPointerMove: handleStepMinimapResizePointerMove,
+          onPointerUp: handleStepMinimapResizePointerUp,
+          onPointerCancel: handleStepMinimapResizePointerUp,
+        }),
+      );
+    };
+
+    const renderStepPhotosSection = () => {
+      if (!isStepsMode) return null;
+      const holdEnds = stepCardIntervals(stepAnimation).map((interval) => interval.holdEnd);
+      const labelForTime = (time) => stepPromptLabelAt({ labels: stepCardLabels, holdEnds }, time);
+      const clearButton = h(
+        'button',
+        {
+          type: 'button',
+          className: 'pfd-btn pfd-step-photo-clear',
+          disabled: stepPhotos.length === 0,
+          onClick: handleStepPhotoClearRequest,
+        },
+        translate('steps.clearPhotos'),
+      );
+      const rows = stepPhotos.map((photo, index) =>
+        h(
+          'div',
+          {
+            key: photo.id,
+            className: 'pfd-step-photo-item' + (stepPhotoDragIndex === index ? ' pfd-step-photo-item--dragging' : ''),
+            onPointerDown: (event) => handleStepPhotoPointerDown(event, index),
+            onPointerMove: handleStepPhotoPointerMove,
+            onPointerUp: handleStepPhotoPointerUp,
+            onPointerCancel: handleStepPhotoPointerCancel,
+            onLostPointerCapture: handleStepPhotoPointerCancel,
+          },
+          h('span', { className: 'pfd-step-photo-index', 'aria-hidden': 'true' }, String(index + 1).padStart(2, '0')),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'pfd-step-photo-thumb',
+              onClick: () => handleStepPhotoOpen(photo),
+              disabled: stepPhotoBusy || stepPlaying,
+              title: translate('steps.photoPreview'),
+              'aria-label': translate('steps.photoPreview'),
+            },
+            photo.thumbnail
+              ? h('img', { src: photo.thumbnail, alt: '' })
+              : h('span', { className: 'pfd-step-photo-thumb-empty' }, '…'),
+          ),
+          h(
+            'div',
+            { className: 'pfd-step-photo-meta' },
+            h('span', { className: 'pfd-step-photo-step' },
+              translate('steps.photoStepLabel', { label: labelForTime(photo.time) || '—' })),
+            h('span', { className: 'pfd-step-photo-time' }, Number(photo.time).toFixed(2) + 's'),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'pfd-step-photo-remove',
+              onClick: () => handleStepPhotoRemove(photo.id),
+              title: translate('steps.removePhoto'),
+              'aria-label': translate('steps.removePhoto'),
+            },
+            '×',
+          ),
+        ),
+      );
+      const listNodes = [];
+      for (let i = 0; i <= stepPhotos.length; i += 1) {
+        if (stepPhotoDragIndex !== null && stepPhotoDropIndex === i) {
+          listNodes.push(h('div', { key: 'photo-drop-' + i, className: 'pfd-step-photo-drop-line', 'aria-hidden': 'true' }));
+        }
+        if (i < rows.length) listNodes.push(rows[i]);
+      }
+      return h(
+        InspectorSection,
+        {
+          id: 'steps-photo-set',
+          title: translate('steps.photoSection'),
+          hint: String(stepPhotos.length),
+          accessory: clearButton,
+          collapsed: stepPhotoSectionCollapsed,
+          onToggle: () => setStepPhotoSectionCollapsed((previous) => !previous),
+          className: 'pfd-steps-photo-section',
+        },
+        stepPhotos.length === 0
+          ? h('div', { className: 'pfd-step-photo-empty' }, translate('steps.noPhotos'))
+          : h('div', { className: 'pfd-step-photo-list' }, listNodes),
+      );
+    };
+
+    const renderStepLeftSidebar = () => {
+      if (!isStepsMode) return null;
+      return h(
+        'aside',
+        { className: 'pfd-sidebar pfd-sidebar--left pfd-steps-sidebar', style: { '--pfd-left-width': leftPanelWidth + 'px' } },
+        h(
+          'div',
+          { className: 'pfd-panel-body pfd-panel-body--stack pfd-steps-left-body' },
+          renderStepMinimap(),
+          renderStepPhotosSection(),
+        ),
+        h(
+          'div',
+          {
+            className: 'pfd-side-handle pfd-side-handle--left',
+            role: 'separator',
+            'aria-orientation': 'vertical',
+            'aria-label': translate('layout.resizeLeft'),
+            title: translate('layout.collapseLeft'),
+            tabIndex: 0,
+            onPointerDown: (event) => handlePanelHandleStart('left', event),
+            onKeyDown: (event) => handlePanelHandleKey('left', event),
+          },
+          h('span', { className: 'pfd-side-handle-grip', 'aria-hidden': 'true' }),
+        ),
+      );
+    };
 
     /* ---- canvas ---- */
     const canvas = h(
@@ -5947,6 +9182,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       {
         className: 'pfd-canvas' + (faceAlignActive ? ' pfd-canvas--face-align' : ''),
         ref: containerRef,
+        style: view === '3d' && stageFrame
+          ? { width: stageFrame.width + 'px', height: stageFrame.height + 'px', flex: '0 0 auto' }
+          : undefined,
         onContextMenu: handleCanvasContextMenu,
       },
       toolRail,
@@ -5993,6 +9231,50 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           h('span', { className: 'pfd-canvas-toggle-icon' }, h(GridIcon, { size: 14 })),
           h('span', { className: 'pfd-canvas-toggle-label' }, translate('canvas.grid')),
         ),
+        workspace === 'drawing'
+          ? h(
+          'details',
+          { key: 'grid-settings', className: 'pfd-grid-menu' },
+          h(
+            'summary',
+            {
+              className: 'pfd-grid-menu-summary',
+              title: translate('canvas.gridSettings'),
+              'aria-label': translate('canvas.gridSettings'),
+            },
+            h(ChevronIcon, { size: 11 }),
+          ),
+          h(
+            'div',
+            { className: 'pfd-grid-menu-body' },
+            h('div', { className: 'pfd-grid-menu-title' }, translate('canvas.gridSettings')),
+            h(Switch, {
+              className: 'pfd-grid-snap-switch',
+              checked: gridSnap,
+              onChange: handleGridSnap,
+              label: translate('canvas.gridSnap'),
+              hint: translate('canvas.gridSnapHint'),
+            }),
+            h(
+              'label',
+              { className: 'pfd-grid-step-row' },
+              h('span', null, translate('canvas.gridStep')),
+              h('input', {
+                key: String(gridStep),
+                type: 'number',
+                defaultValue: String(gridStep),
+                min: '0.001',
+                step: 'any',
+                onBlur: handleGridStepCommit,
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') event.currentTarget.blur();
+                },
+                'aria-label': translate('canvas.gridStep'),
+              }),
+            ),
+          ),
+        )
+          : null,
         view === '3d'
           ? h(
               'button',
@@ -6009,17 +9291,17 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               h('span', { className: 'pfd-canvas-toggle-label' }, translate('texture.mode')),
             )
           : null,
-        isAnimationMode
+        (isAnimationMode || isStepsMode)
           ? h(
           'button',
           {
             key: 'viewfinder',
             type: 'button',
-            className: 'pfd-btn pfd-canvas-toggle' + (viewfinderOn ? ' pfd-btn--active' : ''),
-            onClick: () => setViewfinderOn((value) => !value),
+            className: 'pfd-btn pfd-canvas-toggle' + (viewfinderSettingsOpen ? ' pfd-btn--active' : ''),
+            onClick: () => setViewfinderSettingsOpen((value) => !value),
             title: translate('canvas.viewfinder'),
             'aria-label': translate('canvas.viewfinder'),
-            'aria-pressed': viewfinderOn ? 'true' : 'false',
+            'aria-expanded': viewfinderSettingsOpen ? 'true' : 'false',
           },
           h('span', { className: 'pfd-canvas-toggle-icon' }, h(ViewfinderIcon, { size: 14 })),
           h('span', { className: 'pfd-canvas-toggle-label' }, translate('canvas.viewfinder')),
@@ -6045,7 +9327,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             selectionIsIsolated ? translate('props.unisolate') : translate('props.isolate'),
           ),
         ),
-        (workspace === 'free' || workspace === 'animation') && view === '3d'
+        workspace === 'free' && view === '3d'
           ? h(
               'button',
               {
@@ -6058,26 +9340,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                 'aria-pressed': worldCenterMode ? 'true' : 'false',
               },
               h('span', { className: 'pfd-canvas-toggle-label' }, translate('canvas.resetCenter')),
-            )
-          : null,
-        view === '2d'
-          ? h(
-              'button',
-              {
-                key: 'reference-edit',
-                type: 'button',
-                className: 'pfd-btn pfd-canvas-toggle' + (referenceEditActive ? ' pfd-btn--active' : ''),
-                onClick: handleToggleReferenceEdit,
-                title: translate('canvas.referenceEdit'),
-                'aria-label': translate('canvas.referenceEdit'),
-                'aria-pressed': referenceEditActive ? 'true' : 'false',
-              },
-              h('span', { className: 'pfd-canvas-toggle-icon' }, h(ReferenceIcon, { size: 14 })),
-              h(
-                'span',
-                { className: 'pfd-canvas-toggle-label' },
-                translate('canvas.referenceEdit'),
-              ),
             )
           : null,
       ),
@@ -6097,11 +9359,22 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             h('span', { className: 'pfd-face-badge-label' }, textureFace === 'b' ? 'B' : 'A'),
           )
         : null,
-      isAnimationMode && viewfinderOn
+      (isAnimationMode || isStepsMode) && viewfinderSettingsOpen
         ? h(
             'div',
-            { className: 'pfd-viewfinder-settings', role: 'group', 'aria-label': translate('canvas.viewfinder') },
-            h('div', { className: 'pfd-viewfinder-settings-title' }, translate('canvas.viewfinder')),
+            { className: 'pfd-viewfinder-settings' + (viewfinderVisible ? '' : ' pfd-viewfinder-settings--disabled'), role: 'group', 'aria-label': translate('canvas.viewfinder') },
+            h(
+              'div',
+              { className: 'pfd-viewfinder-settings-head' },
+              h('div', { className: 'pfd-viewfinder-settings-title' }, translate('canvas.viewfinder')),
+              h(Switch, {
+                className: 'pfd-viewfinder-visible-switch',
+                checked: viewfinderVisible,
+                onChange: (checked) => updateViewfinderConfig({ visible: checked }),
+                ariaLabel: translate('viewfinder.toggle'),
+                title: translate('viewfinder.toggle'),
+              }),
+            ),
             h('div', { className: 'pfd-viewfinder-settings-row' },
               h('span', null, translate('viewfinder.ratio')),
               h('div', { className: 'pfd-viewfinder-ratios' },
@@ -6112,38 +9385,52 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                       key: item.key,
                       type: 'button',
                       className: 'pfd-viewfinder-ratio' + (viewfinderRatio === item.key ? ' pfd-viewfinder-ratio--active' : ''),
-                      onClick: () => setViewfinderRatio(item.key),
+                      onClick: () => handleViewfinderRatioChange(item.key),
+                      disabled: !viewfinderVisible,
                       'aria-pressed': viewfinderRatio === item.key ? 'true' : 'false',
                     },
-                    item.key,
+                    item.key === 'free' ? translate('viewfinder.free') : item.key,
                   ),
                 ),
               ),
             ),
-            h('label', { className: 'pfd-viewfinder-settings-row pfd-viewfinder-scale' },
-              h('span', null, translate('viewfinder.size')),
-              h('input', {
-                type: 'range',
-                min: 30,
-                max: 100,
-                step: 0.5,
-                value: viewfinderScaleValue,
-                onChange: (event) => setViewfinderScale(Number(event.target.value)),
-                'aria-label': translate('viewfinder.size'),
-              }),
-              h('span', { className: 'pfd-viewfinder-scale-value' }, viewfinderScaleLabel),
-            ),
             h('div', { className: 'pfd-viewfinder-hint' }, translate('viewfinder.hint')),
           )
         : null,
-      isAnimationMode && viewfinderOn && viewfinderFrameW > 0 && viewfinderFrameH > 0
+      (isAnimationMode || isStepsMode) && viewfinderVisible && viewfinderRect && viewfinderFrameW > 0 && viewfinderFrameH > 0
         ? h(
             'div',
-            { className: 'pfd-viewfinder', 'aria-hidden': 'true' },
-            h('div', {
-              className: 'pfd-viewfinder-frame',
-              style: { width: viewfinderFrameW, height: viewfinderFrameH },
-            }),
+            {
+              className: 'pfd-viewfinder' + (viewfinderSettingsOpen ? ' pfd-viewfinder--editing' : ''),
+              'aria-hidden': viewfinderSettingsOpen ? undefined : 'true',
+            },
+            h(
+              'div',
+              {
+                className: 'pfd-viewfinder-frame',
+                style: {
+                  left: viewfinderRect.left + 'px',
+                  top: viewfinderRect.top + 'px',
+                  width: viewfinderFrameW + 'px',
+                  height: viewfinderFrameH + 'px',
+                },
+                onPointerDown: handleViewfinderPointerDown,
+                onPointerMove: handleViewfinderPointerMove,
+                onPointerUp: handleViewfinderPointerUp,
+                onPointerCancel: handleViewfinderPointerCancel,
+              },
+              viewfinderSettingsOpen
+                ? ['nw', 'ne', 'sw', 'se'].map((corner) => h('span', {
+                    key: 'viewfinder-handle-' + corner,
+                    className: 'pfd-viewfinder-handle pfd-viewfinder-handle--' + corner,
+                    'data-corner': corner,
+                    onPointerDown: (event) => handleViewfinderResizePointerDown(event, corner),
+                    onPointerMove: handleViewfinderPointerMove,
+                    onPointerUp: handleViewfinderPointerUp,
+                    onPointerCancel: handleViewfinderPointerCancel,
+                  }))
+                : null,
+            ),
           )
         : null,
       textureOverlay
@@ -6313,6 +9600,31 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             ),
           )
         : null,
+      isStepsMode && stepAnimation.frames.length > 0
+        ? h(
+            'div',
+            {
+              className: 'pfd-step-current' + (viewfinderSettingsOpen ? ' pfd-step-current--draggable' : ''),
+              ref: stepPromptElRef,
+              style: stepPromptPosition
+                ? { left: stepPromptPosition.left + 'px', top: stepPromptPosition.top + 'px', bottom: 'auto' }
+                : undefined,
+              role: 'status',
+              'aria-label': translate('steps.currentStepWithTotal', { count: String(stepAnimation.frames.length) }) + ' ' + stepCardNumberNow,
+              onPointerDown: handleStepPromptPointerDown,
+              onPointerMove: handleStepPromptPointerMove,
+              onPointerUp: handleStepPromptPointerUp,
+              onPointerCancel: handleStepPromptPointerCancel,
+            },
+            h('span', { className: 'pfd-step-current-label' },
+              translate('steps.currentStepWithTotal', { count: String(stepAnimation.frames.length) })),
+            h('span', { className: 'pfd-step-current-index' },
+              h('span', { className: 'pfd-step-current-major' }, String(stepCardNumberNow).split('.')[0]),
+              String(stepCardNumberNow).includes('.')
+                ? h('span', { className: 'pfd-step-current-minor' }, '.' + String(stepCardNumberNow).split('.')[1])
+                : null),
+          )
+        : null,
     );
 
     /* ---- right properties panel: parts / reference / global ---- */
@@ -6337,6 +9649,60 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         h('input', { className: 'pfd-range pfd-range--wide', type: 'range', ...inputProps }),
       );
 
+    const renderCameraTuningHud = () => {
+      if (!cameraTuningOpen || view !== '3d') return null;
+      return h(
+        'div',
+        {
+          className: 'pfd-camera-hud',
+          role: 'dialog',
+          'aria-label': translate('cameraTuning.title'),
+        },
+        h(
+          'div',
+          { className: 'pfd-camera-hud-head' },
+          h('span', { className: 'pfd-camera-hud-title' }, translate('cameraTuning.title')),
+          h('button', {
+            type: 'button',
+            className: 'pfd-projects-close pfd-camera-hud-close',
+            title: translate('projects.close'),
+            'aria-label': translate('projects.close'),
+            onClick: () => setCameraTuningOpen(false),
+          }, '×'),
+        ),
+        renderSliderBlock(
+          'camera-hud-fov',
+          translate('global.cameraFov'),
+          translate('global.cameraFovValue', { value: String(Math.round(cameraFov)) }),
+          {
+            min: CAMERA_FOV_MIN,
+            max: CAMERA_FOV_MAX,
+            step: 1,
+            value: cameraFov,
+            onChange: (event) => handleCameraFovChange(event.target.value),
+            disabled: stepPlaying || timelinePlaying,
+            'aria-label': translate('global.cameraFov'),
+          },
+        ),
+        h('div', { className: 'pfd-camera-hud-hint' }, translate('cameraTuning.hint')),
+        h(
+          'div',
+          { className: 'pfd-camera-hud-actions' },
+          h(ToolButton, {
+            key: 'camera-hud-reset',
+            label: translate('global.cameraFovReset'),
+            onClick: () => handleCameraFovChange(CAMERA_FOV_DEFAULT),
+            disabled: cameraFov === CAMERA_FOV_DEFAULT,
+          }),
+          h(ToolButton, {
+            key: 'camera-hud-done',
+            label: translate('cameraTuning.done'),
+            onClick: () => setCameraTuningOpen(false),
+          }),
+        ),
+      );
+    };
+
     const renderPartsPanel = () => {
       const selParts = selectedPartIds.map((id) => parts[id]).filter(Boolean);
       const actionButtons = [
@@ -6356,7 +9722,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               },
             })
           : null,
-        workspace === 'free'
+        (workspace === 'free' || isStepsMode)
           ? h(ToolButton, {
               key: 'parts-invert-hinges',
               label: translate('props.invertHinges'),
@@ -6364,7 +9730,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               onClick: handleRequestInvertHinges,
             })
           : null,
-        (workspace === 'free' || isAnimationMode)
+        (workspace === 'free' || isAnimationMode || isStepsMode)
           ? h(ToolButton, {
               key: 'parts-reset-pose',
               label: translate('props.resetPose'),
@@ -6372,13 +9738,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             })
           : null,
       ].filter(Boolean);
-      const deleteControl = !isAnimationMode && selParts.length > 0
+      const deleteControl = !isAnimationMode && !isStepsMode && selParts.length > 0
         ? h(
             React.Fragment,
             null,
             h(
               'div',
-              { className: 'pfd-actions pfd-actions--separate pfd-actions--end' },
+              { className: 'pfd-actions pfd-actions--end' },
               h(ToolButton, {
                 key: 'delete-selected',
                 className: 'pfd-btn--delete',
@@ -6414,29 +9780,18 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                   ),
                 )
               : null,
-            h('div', { className: 'pfd-note' }, translate('props.deleteHint')),
           )
         : null;
       // 对齐选项跟着「操作」区块走：点「对齐」后按钮变「退出对齐」，选项就在它下面。
       const alignInline = alignActive && alignAvailable
         ? h('div', { className: 'pfd-align-inline' }, renderAlignInline())
         : null;
-      const actionSection = (actionButtons.length > 0 || deleteControl)
+      const actionSection = actionButtons.length > 0
         ? h(
             'div',
             { className: 'pfd-section pfd-part-actions' },
             h('div', { className: 'pfd-section-title' }, translate('props.actions')),
             actionButtons.length > 0 ? h('div', { className: 'pfd-actions' }, actionButtons) : null,
-            deleteControl,
-            workspace === 'free'
-              ? h(
-                  'div',
-                  { className: 'pfd-note' },
-                  selectedPartIds.length > 0
-                    ? translate('props.invertScope')
-                    : translate('props.invertAllHint'),
-                )
-              : null,
             alignInline,
           )
         : null;
@@ -6516,7 +9871,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
 
       return h(
         'div',
-        { className: 'pfd-props pfd-parts-panel' },
+        { className: 'pfd-props pfd-parts-panel' + (isStepsMode ? ' pfd-parts-panel--steps' : '') },
         h(
           'div',
           { className: 'pfd-props-title' },
@@ -6531,11 +9886,10 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             ? h('span', { className: 'pfd-badge pfd-badge--isolate' }, translate('tree.isolated'))
             : null,
         ),
-        multi
-          ? h('div', { className: 'pfd-selection-hint' }, translate('selection.multiHint'))
-          : null,
         actionSection,
-        h(
+        isStepsMode
+          ? null
+          : h(
           'div',
           { className: 'pfd-section' },
           h('div', { className: 'pfd-section-title' }, translate('props.summary')),
@@ -6554,7 +9908,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                   'aria-label': translate('props.opacity'),
                 },
               ),
-          isAnimationMode ? null : h('div', { className: 'pfd-note' }, translate('props.opacityHint')),
           // 顶点/边/子件/父件/避让是初期调试信息，默认折叠，需要时再展开。
           h(
             'details',
@@ -6695,14 +10048,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           ),
           h(
             'div',
-            { className: 'pfd-note' },
-            translate('props.foldSnapInfo', {
-              deg: String(foldStepIncrement),
-              steps: String(incrementSteps),
-            }),
-          ),
-          h(
-            'div',
             { className: 'pfd-fold-increment' },
             h(
               'div',
@@ -6752,12 +10097,10 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                 ),
               ),
             ),
-            h('div', { className: 'pfd-note' }, translate('props.foldStepIncrementHint')),
           ),
-          h('div', { className: 'pfd-note' }, translate('props.clampHint')),
             )
           : null,
-        !isAnimationMode
+        !isAnimationMode && !isStepsMode
           ? h(
           'div',
           { className: 'pfd-section' },
@@ -6813,18 +10156,15 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                     onClick: () => handleUnbind(selectedPartIds[0]),
                   })
                 : null,
-            h(ToolButton, {
-              key: 'bind',
-              label: translate('props.bind'),
-              onClick: handleBindTool,
-              active: mode === 'bindParent',
-            }),
           ),
-          mode === 'bindParent'
-            ? h('div', { className: 'pfd-note' }, translate('bind.pickParentHint'))
+          !multi && singlePart && singlePart.linkKind === 'follow' && parentId
+            ? h('div', { className: 'pfd-note' }, translate('follow.relation', { parent: nameOf(parentId) }))
             : null,
-          multi && mode === 'bindParent' && bindCandidateIds.length === 0
-            ? h('div', { className: 'pfd-note pfd-note--warn' }, translate('bind.noCandidate'))
+          mode === 'assemble'
+            ? h('div', { className: 'pfd-note' }, translate('assemble.hint'))
+            : null,
+          mode === 'followTarget'
+            ? h('div', { className: 'pfd-note' }, translate('follow.pickTarget'))
             : null,
           )
         : null,
@@ -6866,7 +10206,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                   disabled: !gizmoReferenceFace,
                 }),
               ),
-              h('div', { className: 'pfd-note' }, translate('freeMove.referenceHint')),
               !multi && singlePart && isRootPart(singlePart)
                 ? h(
                     'div',
@@ -6965,11 +10304,10 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                     }),
                   ),
                 ),
-                h('div', { className: 'pfd-note' }, translate('freeMove.rotationHint')),
               ),
-              h('div', { className: 'pfd-note' }, translate('freeMove.hint')),
             )
           : null,
+        deleteControl,
       );
     };
 
@@ -6983,6 +10321,27 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       h(
         'div',
         { className: 'pfd-props pfd-global-settings' },
+        h(
+          'div',
+          { className: 'pfd-section' },
+          h('div', { className: 'pfd-section-title' }, translate('language.title')),
+          h(
+            'div',
+            { className: 'pfd-actions' },
+            h(ToolButton, {
+              key: 'locale-zh',
+              label: '中文',
+              active: locale === 'zh',
+              onClick: () => handleLocaleChange('zh'),
+            }),
+            h(ToolButton, {
+              key: 'locale-en',
+              label: 'English',
+              active: locale === 'en',
+              onClick: () => handleLocaleChange('en'),
+            }),
+          ),
+        ),
         h(
           'div',
           { className: 'pfd-section' },
@@ -7006,7 +10365,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               }),
             ),
           ),
-          h('div', { className: 'pfd-note' }, translate('color.workspaceHint')),
         ),
         h(
           'div',
@@ -7024,7 +10382,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               t: translate,
             }),
           ),
-          h('div', { className: 'pfd-note' }, translate('color.selectionHint')),
         ),
         h(
           'div',
@@ -7043,40 +10400,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               'aria-label': translate('global.step'),
             },
           ),
-          h(
-            'div',
-            { className: 'pfd-note' },
-            translate('global.stepInfo', {
-              deg: stepAngle,
-              limit: String(foldLimit),
-              max: maxFoldAngle,
-            }),
-          ),
-        ),
-        h(
-          'div',
-          { className: 'pfd-section' },
-          h(
-            'div',
-            { className: 'pfd-kv pfd-step-row' },
-            h('span', null, translate('global.svgCurve')),
-            h(
-              'span',
-              { className: 'pfd-step-input-wrap' },
-              h('input', {
-                className: 'pfd-number',
-                type: 'number',
-                min: 8,
-                max: 128,
-                step: 1,
-                value: svgCurveSegments,
-                onChange: (event) => handleSvgCurveSegments(event.target.value),
-                'aria-label': translate('global.svgCurve'),
-              }),
-              h('span', { className: 'pfd-step-unit' }, translate('global.svgCurveUnit')),
-            ),
-          ),
-          h('div', { className: 'pfd-note' }, translate('global.svgCurveInfo')),
         ),
         h(
           'div',
@@ -7096,7 +10419,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               }),
             ),
           ),
-          h('div', { className: 'pfd-note' }, translate('global.colorHint')),
           h(
             'div',
             { className: 'pfd-edge-list' },
@@ -7153,7 +10475,26 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               },
             ),
           ),
-          h('div', { className: 'pfd-note' }, translate('edge.hint')),
+        ),
+        h(
+          'div',
+          { className: 'pfd-section' },
+          h('div', { className: 'pfd-section-title' }, translate('global.camera')),
+          h(
+            'div',
+            { className: 'pfd-camera-setting-row' },
+            h('span', { className: 'pfd-camera-setting-label' }, translate('global.cameraFov')),
+            h('span', { className: 'pfd-camera-setting-value' }, translate('global.cameraFovValue', { value: String(Math.round(cameraFov)) })),
+          ),
+          h(ToolButton, {
+            key: 'camera-tune',
+            className: 'pfd-camera-tune-btn',
+            label: translate('global.cameraTune'),
+            title: view === '3d' ? translate('global.cameraTune') : translate('global.cameraTune3dOnly'),
+            onClick: handleOpenCameraTuning,
+            disabled: view !== '3d',
+          }),
+          h('div', { className: 'pfd-note pfd-camera-fov-hint' }, translate('global.cameraFovHint')),
         ),
       );
 
@@ -7195,6 +10536,193 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             h('div', { className: 'pfd-settings-body' }, renderGlobalPanel()),
           ),
         )
+      : null;
+
+    const referenceImportModal = referenceImportOpen
+      ? (() => {
+          const svgSelected = isSvgReferenceFile(referenceImportFile);
+          const rasterSelected = isRasterReferenceFile(referenceImportFile);
+          const kindKnown = !!referenceImportFile && (svgSelected || rasterSelected);
+          const calibrationScaleNumber = Number(snapshot.calibrationScale);
+          const calibrationScaleText = Number.isFinite(calibrationScaleNumber) ? String(Number(calibrationScaleNumber.toFixed(4))) : '1';
+          const importedReferenceCalibration = snapshot.calibrated === true
+            ? (snapshot.calibrationScaleUnknown === true ? 'unknown' : 'scaled')
+            : 'none';
+          return h(
+            'div',
+            {
+              className: 'pfd-modal-backdrop',
+              role: 'presentation',
+              onPointerDown: (event) => {
+                if (event.target === event.currentTarget) closeReferenceImport();
+              },
+            },
+            h(
+              'div',
+              {
+                className: 'pfd-settings-modal pfd-reference-import-modal',
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': translate('reference.importTitle'),
+              },
+              h(
+                'div',
+                { className: 'pfd-settings-head' },
+                h('span', { className: 'pfd-settings-title' }, translate('reference.importTitle')),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'pfd-projects-close',
+                    title: translate('common.cancel'),
+                    'aria-label': translate('common.cancel'),
+                    disabled: referenceImportBusy,
+                    onClick: closeReferenceImport,
+                  },
+                  '×',
+                ),
+              ),
+              h(
+                'div',
+                { className: 'pfd-settings-body' },
+                h(
+                  'div',
+                  { className: 'pfd-reference-import-file' },
+                  h('div', { className: 'pfd-field-label' }, translate('reference.file')),
+                  h(
+                    'div',
+                    { className: 'pfd-reference-import-file-row' },
+                    h(
+                      'span',
+                      { className: 'pfd-reference-import-file-name' + (referenceImportFile ? '' : ' pfd-reference-import-file-name--empty') },
+                      referenceImportFile ? referenceImportFile.name : translate('reference.noFileSelected'),
+                    ),
+                    h(ToolButton, {
+                      key: 'browse-reference',
+                      label: referenceImportFile ? translate('reference.chooseAnother') : translate('reference.chooseFile'),
+                      onClick: handleImportClick,
+                      disabled: referenceImportBusy,
+                    }),
+                  ),
+                ),
+                h(
+                  'div',
+                  { className: 'pfd-reference-import-options' },
+                  svgSelected
+                    ? [
+                        h(
+                          'div',
+                          { key: 'auto-optimize-row', className: 'pfd-ref-option-row' },
+                          h(
+                            'div',
+                            { className: 'pfd-ref-option-control' },
+                            h(Switch, {
+                              checked: referenceImportAuto,
+                              onChange: setReferenceImportAuto,
+                              label: translate('reference.autoOptimize'),
+                              disabled: referenceImportBusy,
+                            }),
+                          ),
+                          h(
+                            'div',
+                            {
+                              className: 'pfd-ref-option-hint',
+                              title: translate('reference.autoOptimizeHint'),
+                            },
+                            translate('reference.autoOptimizeShort'),
+                          ),
+                        ),
+                        h(
+                          'div',
+                          { key: 'curve-precision-row', className: 'pfd-ref-option-row' },
+                          h(
+                            'label',
+                            { className: 'pfd-ref-option-control pfd-ref-precision-control' },
+                            h('span', null, translate('reference.curvePrecision')),
+                            h('input', {
+                              className: 'pfd-number',
+                              type: 'number',
+                              min: 8,
+                              max: 128,
+                              step: 1,
+                              value: referenceImportPrecision,
+                              disabled: referenceImportBusy,
+                              onChange: (event) => setReferenceImportPrecision(event.target.value),
+                              'aria-label': translate('reference.curvePrecision'),
+                            }),
+                            h('span', { className: 'pfd-step-unit' }, translate('global.svgCurveUnit')),
+                          ),
+                          h(
+                            'div',
+                            {
+                              className: 'pfd-ref-option-hint',
+                              title: translate('reference.curvePrecisionHint'),
+                            },
+                            translate('reference.curvePrecisionShort'),
+                          ),
+                        ),
+                      ]
+                    : null,
+                  h(
+                    'div',
+                    { className: 'pfd-ref-option-row' },
+                    h(
+                      'div',
+                      { className: 'pfd-ref-option-control' },
+                      h(Switch, {
+                        checked: referenceImportClear,
+                        onChange: setReferenceImportClear,
+                        label: translate('reference.clearGuides'),
+                        disabled: referenceImportBusy,
+                      }),
+                    ),
+                    h(
+                      'div',
+                      {
+                        className: 'pfd-ref-option-hint',
+                        title: translate('reference.clearGuidesHint'),
+                      },
+                      translate('reference.clearGuidesShort'),
+                    ),
+                  ),
+                ),
+                importedReferenceCalibration === 'scaled'
+                  ? h('div', { className: 'pfd-reference-import-scale' },
+                      translate('reference.importScaleHint', { scale: calibrationScaleText }))
+                  : null,
+                importedReferenceCalibration === 'unknown'
+                  ? h('div', { className: 'pfd-reference-import-scale pfd-reference-import-scale--warn' },
+                      translate('reference.importScaleUnknown'))
+                  : null,
+                importedReferenceCalibration !== 'none' && !referenceImportClear
+                  ? h('div', { className: 'pfd-reference-import-scale-hint' }, translate('reference.importScaleKeepOldHint'))
+                  : null,
+                h('div', { className: 'pfd-reference-import-note' }, translate('reference.importNote')),
+                referenceImportError
+                  ? h('div', { className: 'pfd-note pfd-note--warn' }, referenceImportError)
+                  : null,
+              ),
+              h(
+                'div',
+                { className: 'pfd-settings-footer' },
+                h(ToolButton, {
+                  key: 'cancel-reference-import',
+                  label: translate('common.cancel'),
+                  onClick: closeReferenceImport,
+                  disabled: referenceImportBusy,
+                }),
+                h(ToolButton, {
+                  key: 'confirm-reference-import',
+                  label: referenceImportBusy
+                    ? translate('reference.importBusy')
+                    : translate('common.confirm'),
+                  onClick: handleConfirmReferenceImport,
+                  disabled: referenceImportBusy || !referenceImportFile || !kindKnown,
+                }),
+              ),
+            ),
+          );
+        })()
       : null;
 
     const renderReferencePanel = () => {
@@ -7245,21 +10773,22 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           h(
             'div',
             { className: 'pfd-actions' },
+            hasReferenceGuides
+              ? h(ToolButton, {
+                  key: 'adjust-reference',
+                  label: referenceEditActive ? translate('reference.adjustExit') : translate('reference.adjust'),
+                  title: translate('reference.adjustHint'),
+                  active: referenceEditActive,
+                  onClick: handleToggleReferenceEdit,
+                })
+              : null,
             h(ToolButton, {
               key: 'upload-reference',
               label: referenceMeta || hasReferenceGuides
-                ? translate('reference.upload')
-                : translate('reference.uploadFirst'),
+                ? translate('reference.replace')
+                : translate('reference.import'),
               onClick: handleReferenceUpload,
             }),
-            hasReferenceGuides
-              ? h(ToolButton, {
-                  key: 'optimize-reference',
-                  label: translate('reference.optimize'),
-                  title: translate('reference.optimizeHint'),
-                  onClick: handleOptimizeGuides,
-                })
-              : null,
             referenceMeta || hasReferenceGuides
               ? h(ToolButton, {
                   key: 'clear-reference',
@@ -7268,11 +10797,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                   danger: true,
                 })
               : null,
-          ),
-          h(
-            'div',
-            { className: 'pfd-note' },
-            svgReference ? translate('reference.svgHint') : translate('reference.panelHint'),
           ),
         );
       }
@@ -7302,6 +10826,17 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             onChange: handleReferenceOnTop,
             label: translate('reference.onTop'),
             title: translate('reference.onTopHint'),
+          }),
+        ),
+        h(
+          'div',
+          { className: 'pfd-actions' },
+          h(ToolButton, {
+            key: 'adjust-reference',
+            label: referenceEditActive ? translate('reference.adjustExit') : translate('reference.adjust'),
+            title: translate('reference.adjustHint'),
+            active: referenceEditActive,
+            onClick: handleToggleReferenceEdit,
           }),
         ),
         renderSliderBlock(
@@ -7426,7 +10961,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               'aria-label': translate('reference.traceOpacity'),
             },
           ),
-          h('div', { className: 'pfd-note' }, translate('reference.traceHint')),
         ),
         h(
           'div',
@@ -7443,7 +10977,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             danger: true,
           }),
         ),
-        h('div', { className: 'pfd-note' }, translate('reference.panelHint')),
       );
     };
 
@@ -7487,9 +11020,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       event.preventDefault();
       const startY = event.clientY;
       const startHeight = timelineHeight;
-      const maxHeight = Math.max(240, Math.min(540, window.innerHeight * 0.7));
+      const maxHeight = Math.max(240, Math.min(TIMELINE_HEIGHT_MAX, window.innerHeight * 0.7));
       const onMove = (moveEvent) => {
-        const next = Math.min(maxHeight, Math.max(180, startHeight + (startY - moveEvent.clientY)));
+        const next = Math.min(maxHeight, Math.max(TIMELINE_HEIGHT_MIN, startHeight + (startY - moveEvent.clientY)));
         setTimelineHeight(next);
       };
       const onUp = () => {
@@ -7536,11 +11069,10 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             (dragging ? ' pfd-tl-key--dragging' : '') +
             (groupDragging ? ' pfd-tl-key--group-dragging' : ''),
           style: { left: timelineTimeToLeft(time) + 'px' },
-          title:
-            timelineChannelLabel(channel) +
-            ' @ ' +
-            time.toFixed(2) +
-            's（拖动调整时间）',
+          title: translate('timeline.keyTitle', {
+            channel: timelineChannelLabel(channel),
+            time: time.toFixed(2),
+          }),
           'aria-label': translate('timeline.keyAt', { channel: timelineChannelLabel(channel), time: time.toFixed(2) }),
           onPointerDown: (event) => handleTimelineKeyDown(event, trackId, channel, { ...key, time }),
           onPointerMove: handleTimelineKeyMove,
@@ -7561,6 +11093,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       const keys = track && track.channels && track.channels[channel]
         ? track.channels[channel].keys
         : [];
+      if (channel === 'visibility' && keys.length === 0) return null;
       const keyAtPlayhead = keys.find((key) => Math.abs(key.time - timelineTime) < 1e-3) || null;
       const hasSelectedGroupKey = !!(
         selectedTimelineKeyData &&
@@ -7590,7 +11123,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         },
         h('span', { className: 'pfd-tl-channel-icon', 'aria-hidden': 'true' }, h(ChannelIcon, { channel, size: 12 })),
         h('span', { className: 'pfd-tl-channel-name' }, timelineChannelLabel(channel)),
-        h(
+        channel === 'visibility' ? h('span', { className: 'pfd-tl-group-badge' }, 'ON/OFF') : h(
           'button',
           {
             type: 'button',
@@ -7651,6 +11184,523 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         }),
       );
 
+    const renderStepTimeline = () => {
+      const frames = stepAnimation.frames;
+      const intervals = stepCardIntervals(stepAnimation);
+      const holdPx = Math.max(0, (Number(stepAnimation.hold) || 0) * stepPixelsPerSecond);
+      const lastZoneWidth = Math.max(holdPx, STEP_LAST_INSERT_WIDTH);
+      const lastZoneExtra = frames.length > 0 ? Math.max(0, lastZoneWidth - holdPx) : 0;
+      const timelineWidth = Math.max(
+        stepMeasuredWidth,
+        stepTotalDuration * stepPixelsPerSecond + TIMELINE_BLEED * 2 + lastZoneExtra,
+      );
+      const rulerMaxTime = Math.max(stepTotalDuration, (timelineWidth - TIMELINE_BLEED * 2) / stepPixelsPerSecond);
+      const stepX = (time) => TIMELINE_BLEED + Math.max(0, Number(time) || 0) * stepPixelsPerSecond;
+      const insertionVisualLeft = frames.length === 0 ? STEP_LAST_INSERT_WIDTH / 2 : Math.max(0, holdPx / 2);
+      const insertionZones = frames.map((frame, index) => ({
+            slot: index + 1,
+            left: stepX(intervals[index].end),
+            width: index === frames.length - 1 ? lastZoneWidth : Math.max(holdPx, STEP_MIN_INSERT_WIDTH),
+            visualLeft: insertionVisualLeft,
+          }));
+      const cameraAtTime = stepAnimation.cameraKeys.find(
+        (key) => Math.abs(key.time - stepCurrentTime) < 0.02,
+      );
+      const frameLabel = (frame, index) => {
+        const title = translate('steps.cardStep', { n: stepCardLabels[index] || String(index + 1) });
+        if (frame.kind === 'stage-add' || frame.kind === 'stage-remove') {
+          const group = frame.rootId && parts[frame.rootId] ? nameOf(frame.rootId) : translate('steps.groups');
+          const subtitle = translate(frame.kind === 'stage-add' ? 'steps.cardAdd' : 'steps.cardRemove', { group });
+          return { title, subtitle, full: title + ' · ' + subtitle };
+        }
+        return { title, subtitle: null, full: title };
+      };
+      const ghostIndex = stepCardDrag && stepCardDrag.moved
+        ? frames.findIndex((frame) => frame.id === stepCardDrag.frameId)
+        : -1;
+      const ghostFrame = ghostIndex >= 0 ? frames[ghostIndex] : null;
+      const ghostLabel = ghostFrame ? frameLabel(ghostFrame, ghostIndex) : null;
+      const dragFrameCount = stepCardDrag && Array.isArray(stepCardDrag.frameIds) ? stepCardDrag.frameIds.length : 1;
+      const selectStepAtClientX = (clientX) => {
+        if (frames.length === 0) return;
+        const at = stepTimeAtClientX(clientX);
+        let target = frames.length - 1;
+        for (let i = 0; i < intervals.length; i += 1) {
+          if (at <= intervals[i].holdEnd + 1e-6) {
+            target = i;
+            break;
+          }
+        }
+        handleStepSelectFrame(frames[target].id);
+      };
+
+      const handleStepBackgroundPointerDown = (event) => {
+        if (stepPlaying || frames.length === 0) return;
+        if (event.button !== undefined && event.button !== 0) return;
+        event.stopPropagation();
+        selectStepAtClientX(event.clientX);
+      };
+
+      const handleStepTrackPointerDown = (event) => {
+        if (stepPlaying || frames.length === 0) return;
+        if (event.button !== undefined && event.button !== 0) return;
+        event.stopPropagation();
+        event.preventDefault();
+        try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* 忽略 */ }
+        stepMarqueeRef.current = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          startTime: stepTimeAtClientX(event.clientX),
+          moved: false,
+        };
+        setStepMarquee(null);
+      };
+
+      const handleStepTrackPointerMove = (event) => {
+        const drag = stepMarqueeRef.current;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+        const dx = event.clientX - drag.startX;
+        const dy = event.clientY - (drag.startY || event.clientY);
+        if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+        drag.moved = true;
+        const time = stepTimeAtClientX(event.clientX);
+        const startTime = Math.min(drag.startTime, time);
+        const endTime = Math.max(drag.startTime, time);
+        const selected = [];
+        frames.forEach((frame, index) => {
+          const interval = intervals[index];
+          if (!interval) return;
+          if (endTime >= interval.start - 1e-9 && startTime <= interval.end + 1e-9) selected.push(frame.id);
+        });
+        setStepMarquee({ startTime, endTime });
+        setStepRangeSelectedIds(selected);
+        setStepSelectedFrameId(null);
+      };
+
+      const handleStepTrackPointerUp = (event) => {
+        const drag = stepMarqueeRef.current;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+        stepMarqueeRef.current = null;
+        try {
+          if (event.currentTarget.hasPointerCapture && event.currentTarget.hasPointerCapture(event.pointerId)) {
+            event.currentTarget.releasePointerCapture(event.pointerId);
+          }
+        } catch { /* 忽略 */ }
+        if (drag.moved) {
+          setStepMarquee(null);
+        } else {
+          selectStepAtClientX(event.clientX);
+        }
+      };
+
+      const handleStepTrackPointerCancel = (event) => {
+        const drag = stepMarqueeRef.current;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+        stepMarqueeRef.current = null;
+        setStepMarquee(null);
+      };
+      const tickStep = stepTotalDuration <= 8 ? 1 : stepTotalDuration <= 20 ? 2 : stepTotalDuration <= 60 ? 5 : 10;
+      const ticks = [];
+      for (let t = 0; t <= rulerMaxTime + 1e-6; t += tickStep) {
+        ticks.push(Math.round(t * 100) / 100);
+      }
+      const stepZoomSliderValue = Math.round(
+        (Math.log(stepTimelineZoom / STEP_ZOOM_MIN) / Math.log(STEP_ZOOM_MAX / STEP_ZOOM_MIN)) * 100,
+      );
+      const stepVisibleSpan = Math.min(
+        stepTotalDuration,
+        Math.max(0, (stepMeasuredWidth - TIMELINE_BLEED * 2) / Math.max(stepPixelsPerSecond, 1)),
+      );
+      return h(
+        'section',
+        {
+          className: 'pfd-timeline pfd-step-timeline',
+          style: { height: timelineHeight + 'px', flexBasis: timelineHeight + 'px' },
+          'aria-label': translate('steps.title'),
+        },
+        h('div', {
+          className: 'pfd-timeline-resize',
+          role: 'separator',
+          'aria-orientation': 'horizontal',
+          'aria-label': translate('timeline.resize'),
+          title: translate('timeline.resizeHint'),
+          onPointerDown: handleTimelineResizeStart,
+          onDoubleClick: () => setTimelineHeight(TIMELINE_HEIGHT_DEFAULT),
+        }),
+        h(
+          'div',
+          { className: 'pfd-timeline-controls pfd-step-controls' },
+          h('div', { className: 'pfd-timeline-title' }, translate('timeline.title')),
+          h('label', { className: 'pfd-step-number' },
+            h('span', null, translate('steps.duration')),
+            h('input', {
+              className: 'pfd-number',
+              type: 'number', min: 0.1, max: 60, step: 0.1,
+              value: stepAnimation.duration,
+              disabled: stepPlaying,
+              'aria-label': translate('steps.duration'),
+              onChange: (event) => handleStepDurationChange(event.target.value),
+            }),
+            h('span', null, 's'),
+          ),
+          h('label', { className: 'pfd-step-number' },
+            h('span', null, translate('steps.holdLabel')),
+            h('input', {
+              className: 'pfd-number',
+              type: 'number', min: 0, max: 60, step: 0.1,
+              value: stepAnimation.hold,
+              disabled: stepPlaying,
+              'aria-label': translate('steps.holdLabel'),
+              onChange: (event) => handleStepHoldChange(event.target.value),
+            }),
+            h('span', null, 's'),
+          ),
+          h(ToolButton, {
+            key: 'step-clear',
+            className: 'pfd-step-delete pfd-step-clear',
+            label: translate('steps.clear'),
+            onClick: handleStepClearRequest,
+            disabled: stepPlaying || frames.length === 0,
+            danger: true,
+          }),
+          h(ToolButton, {
+            key: 'step-export',
+            className: 'pfd-step-export',
+            label: translate('steps.export'),
+            onClick: handleStepExport,
+            disabled: stepPlaying || frames.length === 0,
+          }),
+          h(ToolButton, {
+            key: 'step-guide',
+            className: 'pfd-step-guide',
+            label: translate('steps.guide'),
+            onClick: handleInstallGuideOpen,
+            disabled: stepPlaying || frames.length === 0,
+          }),
+          h(ToolButton, {
+            key: 'step-photo',
+            className: 'pfd-step-photo-btn',
+            label: translate('steps.photo'),
+            title: translate('steps.photoHint'),
+            onClick: handleStepPhotoCapture,
+            disabled: stepPlaying || stepPhotoBusy || !viewfinderVisible || !viewfinderRect || frames.length === 0,
+          }),
+          h(
+            'div',
+            { className: 'pfd-tl-zoom' },
+            h('span', null, translate('timeline.zoom')),
+            h('button', {
+              type: 'button',
+              className: 'pfd-tl-zoom-btn',
+              onClick: () => handleStepZoomStep(1 / 1.25),
+              'aria-label': translate('timeline.zoomOut'),
+              title: translate('timeline.zoomOut'),
+            }, '−'),
+            h('input', {
+              type: 'range',
+              className: 'pfd-range pfd-tl-zoom-range',
+              min: 0,
+              max: 100,
+              step: 1,
+              value: stepZoomSliderValue,
+              onChange: (event) => handleStepZoomSlider(event.target.value),
+              'aria-label': translate('timeline.zoom'),
+            }),
+            h('button', {
+              type: 'button',
+              className: 'pfd-tl-zoom-btn',
+              onClick: () => handleStepZoomStep(1.25),
+              'aria-label': translate('timeline.zoomIn'),
+              title: translate('timeline.zoomIn'),
+            }, '+'),
+            h('span', { className: 'pfd-tl-zoom-value' },
+              translate('timeline.visibleSpan', { span: stepVisibleSpan.toFixed(stepVisibleSpan < 10 ? 1 : 0) })),
+            h('button', {
+              type: 'button',
+              className: 'pfd-tl-fit',
+              onClick: handleStepFitZoom,
+              title: translate('timeline.fit'),
+            }, translate('timeline.fit')),
+          ),
+          h('div', { className: 'pfd-tl-spacer', 'aria-hidden': 'true' }),
+          h(
+            'span',
+            { className: 'pfd-tl-clock' },
+            h('strong', null, stepCurrentTime.toFixed(2)),
+            h('span', null, 's / ' + stepTotalDuration.toFixed(2) + 's'),
+          ),
+          h(ToolButton, {
+            key: 'step-play',
+            className: 'pfd-step-play',
+            label: stepPlaying ? translate('timeline.stop') : translate('timeline.play'),
+            onClick: handleStepPlay,
+            disabled: frames.length === 0,
+          }),
+        ),
+        h(
+          'div',
+          { className: 'pfd-step-tracks-wrap' },
+          h(
+            'div',
+            { className: 'pfd-step-track-names', style: { width: STEP_TRACK_LABEL_WIDTH + 'px' } },
+            h('div', { className: 'pfd-tl-tracks-head' }, translate('timeline.tracksHead')),
+            h(
+              'div',
+              { className: 'pfd-step-camera-row' },
+              h('span', { className: 'pfd-step-camera-label' }, translate('steps.cameraKeys')),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'pfd-tl-keybtn pfd-step-camera-keybtn' + (cameraAtTime ? ' pfd-tl-keybtn--filled' : ''),
+                  title: cameraAtTime ? translate('steps.removeCameraKey') : translate('steps.addCameraKey'),
+                  'aria-label': cameraAtTime ? translate('steps.removeCameraKey') : translate('steps.addCameraKey'),
+                  'aria-pressed': cameraAtTime ? 'true' : 'false',
+                  disabled: stepPlaying || frames.length === 0,
+                  onClick: handleStepCameraKey,
+                },
+                h(KeyframeIcon, { size: 12, filled: !!cameraAtTime }),
+              ),
+            ),
+            h(
+              'div',
+              { className: 'pfd-step-step-name-row' },
+              h('span', { className: 'pfd-step-track-fixed-label' }, translate('steps.list')),
+              h('span', { className: 'pfd-step-track-count' }, String(frames.length)),
+            ),
+          ),
+          h(
+            'div',
+            {
+              className: 'pfd-step-scroll',
+              ref: stepScrollRef,
+              onWheel: (event) => {
+                if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+                  event.currentTarget.scrollLeft += event.deltaY;
+                }
+              },
+            },
+            h(
+              'div',
+              {
+                className: 'pfd-step-content',
+                style: { width: timelineWidth + 'px', minWidth: '100%' },
+              },
+              h(
+                'div',
+                {
+                  className: 'pfd-step-ruler',
+                  onPointerDown: handleStepScrubPointerDown,
+                  onPointerMove: handleStepScrubPointerMove,
+                  onPointerUp: handleStepScrubPointerUp,
+                  onPointerCancel: handleStepScrubPointerCancel,
+                },
+                ticks.map((t) => h(
+                  'span',
+                  { key: 'step-tick-' + t, className: 'pfd-step-tick', style: { left: stepX(t) + 'px' } },
+                  h('i', null),
+                  h('b', null, t + 's'),
+                )),
+              ),
+              h(
+                'div',
+                { className: 'pfd-step-grid', 'aria-hidden': 'true' },
+                ticks.map((t) => h('span', {
+                  key: 'step-grid-' + t,
+                  className: 'pfd-step-grid-line',
+                  style: { left: stepX(t) + 'px' },
+                })),
+              ),
+              h(
+                'div',
+                { className: 'pfd-step-camera-track', onPointerDown: handleStepBackgroundPointerDown },
+                stepAnimation.cameraKeys.length === 0
+                  ? null
+                  : stepAnimation.cameraKeys.map((key) => {
+                      const keyDrag = stepCameraDrag && stepCameraDrag.keyId === key.id;
+                      const keyTime = keyDrag ? stepCameraDrag.time : key.time;
+                      return h(
+                        'button',
+                        {
+                          key: 'step-camera-key-' + key.id,
+                          type: 'button',
+                          className:
+                            'pfd-tl-key' +
+                            (key.id === stepSelectedCameraKeyId ? ' pfd-tl-key--selected' : '') +
+                            (keyDrag ? ' pfd-tl-key--dragging' : ''),
+                          style: { left: stepX(keyTime) + 'px' },
+                          title: translate('steps.cameraKeys') + ' ' + keyTime.toFixed(2) + 's',
+                          'aria-label': translate('steps.cameraKeys') + ' ' + keyTime.toFixed(2) + 's',
+                          'aria-pressed': key.id === stepSelectedCameraKeyId ? 'true' : 'false',
+                          onPointerDown: (event) => handleStepCameraKeyPointerDown(event, key),
+                          onPointerMove: handleStepCameraKeyPointerMove,
+                          onPointerUp: handleStepCameraKeyPointerUp,
+                          onPointerCancel: handleStepCameraKeyPointerCancel,
+                        },
+                      );
+                    }),
+              ),
+              stepMarquee
+                ? h('div', {
+                    className: 'pfd-step-marquee',
+                    style: {
+                      left: stepX(Math.min(stepMarquee.startTime, stepMarquee.endTime)) + 'px',
+                      width: Math.max(2, Math.abs(stepX(stepMarquee.endTime) - stepX(stepMarquee.startTime))) + 'px',
+                    },
+                    'aria-hidden': 'true',
+                  })
+                : null,
+              h(
+                'div',
+                {
+                  className: 'pfd-step-track',
+                  ref: stepTrackRef,
+                  onPointerDown: handleStepTrackPointerDown,
+                  onPointerMove: handleStepTrackPointerMove,
+                  onPointerUp: handleStepTrackPointerUp,
+                  onPointerCancel: handleStepTrackPointerCancel,
+                },
+                frames.length === 0
+                  ? h('div', { className: 'pfd-step-track-empty pfd-step-track-empty--steps' }, translate('steps.noFrames'))
+                  : frames.map((frame, index) => {
+                      const interval = intervals[index] || { start: 0, end: stepTotalDuration };
+                      const left = stepX(interval.start);
+                      const width = Math.max(72, (interval.end - interval.start) * stepPixelsPerSecond);
+                      const dragSource = stepCardDrag && stepCardDrag.moved &&
+                        (Array.isArray(stepCardDrag.frameIds) ? stepCardDrag.frameIds : [stepCardDrag.frameId]).includes(frame.id);
+                      const placeholder = dragSource
+                        ? h('div', {
+                            key: 'step-placeholder-' + frame.id,
+                            className: 'pfd-step-card-placeholder',
+                            style: { left: left + 'px', width: width + 'px' },
+                          })
+                        : null;
+                      const card = h(
+                        'div',
+                        {
+                          key: 'step-card-' + frame.id,
+                          className:
+                            'pfd-step-card' +
+                            (frame.kind === 'stage-add' ? ' pfd-step-card--stage' : '') +
+                            (frame.id === stepSelectedFrameId ? ' pfd-step-card--active' : '') +
+                            (stepRangeSelectedIds.includes(frame.id) ? ' pfd-step-card--range-selected' : '') +
+                            (dragSource ? ' pfd-step-card--dragging' : ''),
+                          style: { left: left + 'px', width: width + 'px' },
+                          role: 'button',
+                          tabIndex: 0,
+                          'aria-pressed': frame.id === stepSelectedFrameId || stepRangeSelectedIds.includes(frame.id) ? 'true' : 'false',
+                          title: frameLabel(frame, index).full,
+                          onPointerDown: (event) => handleStepCardPointerDown(event, frame, index),
+                          onPointerMove: handleStepCardPointerMove,
+                          onPointerUp: handleStepCardPointerUp,
+                          onPointerCancel: handleStepCardPointerCancel,
+                          onKeyDown: (event) => {
+                            if (event.key === 'Enter' || event.key === ' ') {
+                              event.preventDefault();
+                              handleStepSelectFrame(frame.id);
+                            }
+                          },
+                        },
+                        h('span', { className: 'pfd-step-card-label' }, frameLabel(frame, index).title),
+                        frameLabel(frame, index).subtitle
+                          ? h('span', { className: 'pfd-step-card-sub' }, frameLabel(frame, index).subtitle)
+                          : null,
+                      );
+                      return h(React.Fragment, { key: 'step-row-' + frame.id }, [placeholder, card]);
+                    }),
+                ...insertionZones.map((zone) => h(
+                  'div',
+                  {
+                    key: 'step-insert-zone-' + zone.slot,
+                    className:
+                      'pfd-step-insert-zone' +
+                      (stepCardDrag && stepCardDrag.moved && !stepCardDrag.delete && stepCardDrag.targetIndex === zone.slot
+                        ? ' pfd-step-insert-zone--active'
+                        : ''),
+                    style: {
+                      left: zone.left + 'px',
+                      width: zone.width + 'px',
+                      '--pfd-insert-line-left': zone.visualLeft + 'px',
+                    },
+                    role: 'button',
+                    tabIndex: 0,
+                    title: translate('steps.insertHere'),
+                    'aria-label': translate('steps.insertHere'),
+                    'aria-hidden': stepPlaying ? 'true' : undefined,
+                    onPointerDown: (event) => {
+                      if (stepPlaying) return;
+                      event.stopPropagation();
+                      event.preventDefault();
+                      handleStepInsertAt(zone.slot);
+                    },
+                    onKeyDown: (event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        handleStepInsertAt(zone.slot);
+                      }
+                    },
+                  },
+                  h(
+                    'span',
+                    { className: 'pfd-step-insert-plus', 'aria-hidden': 'true' },
+                    h(
+                      'svg',
+                      { width: 18, height: 18, viewBox: '0 0 18 18', 'aria-hidden': 'true' },
+                      h('circle', { cx: 9, cy: 9, r: 9, fill: '#D8516B' }),
+                      h('path', {
+                        d: 'M9 4.6 V13.4 M4.6 9 H13.4',
+                        fill: 'none',
+                        stroke: '#ffffff',
+                        strokeWidth: 1.8,
+                        strokeLinecap: 'round',
+                      }),
+                    ),
+                  ),
+                )),
+              ),
+              h('span', {
+                className: 'pfd-step-playhead',
+                style: { left: stepX(stepCurrentTime) + 'px' },
+                role: 'slider',
+                'aria-label': translate('steps.title'),
+                'aria-valuemin': 0,
+                'aria-valuemax': stepTotalDuration,
+                'aria-valuenow': stepCurrentTime,
+                onPointerDown: handleStepScrubPointerDown,
+                onPointerMove: handleStepScrubPointerMove,
+                onPointerUp: handleStepScrubPointerUp,
+                onPointerCancel: handleStepScrubPointerCancel,
+              }),
+            ),
+          ),
+        ),
+        ghostFrame
+          ? h(
+              'div',
+              {
+                key: 'step-drag-ghost',
+                className: 'pfd-step-card pfd-step-drag-ghost' + (stepCardDrag.delete ? ' pfd-step-card--delete' : ''),
+                style: {
+                  left: (stepCardDrag.pointerX - stepCardDrag.offsetX) + 'px',
+                  top: (stepCardDrag.pointerY - stepCardDrag.offsetY) + 'px',
+                  width: (stepCardDrag.width || 100) + 'px',
+                  height: (stepCardDrag.height || 60) + 'px',
+                },
+              },
+              stepCardDrag.delete
+                ? h('span', { className: 'pfd-step-card-label' }, translate('steps.cardDelete'))
+                : [
+                    h('span', { key: 'ghost-title', className: 'pfd-step-card-label' }, ghostLabel.title + (dragFrameCount > 1 ? ' ×' + dragFrameCount : '')),
+                    ghostLabel.subtitle
+                      ? h('span', { key: 'ghost-sub', className: 'pfd-step-card-sub' }, ghostLabel.subtitle)
+                      : null,
+                  ],
+            )
+          : null,
+      );
+    };
+
     const renderSnapshotTimeline = () => {
       const rootTrackRows = timelineRoots.map((rootId) => ({
         rootId,
@@ -7693,7 +11743,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           'aria-label': translate('timeline.resize'),
           title: translate('timeline.resizeHint'),
           onPointerDown: handleTimelineResizeStart,
-          onDoubleClick: () => setTimelineHeight(258),
+          onDoubleClick: () => setTimelineHeight(TIMELINE_HEIGHT_DEFAULT),
         }),
         h(
           'div',
@@ -7775,7 +11825,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               'aria-label': translate('timeline.zoom'),
             }),
             h('button', { type: 'button', className: 'pfd-tl-zoom-btn', onClick: () => handleTimelineZoomStep(1.6), 'aria-label': translate('timeline.zoomIn'), title: translate('timeline.zoomIn') }, '+'),
-            h('span', { className: 'pfd-tl-zoom-value' }, '可见 ' + timelineVisibleSpan.toFixed(timelineVisibleSpan < 10 ? 1 : 0) + 's'),
+            h('span', { className: 'pfd-tl-zoom-value' }, translate('timeline.visibleSpan', { span: timelineVisibleSpan.toFixed(timelineVisibleSpan < 10 ? 1 : 0) })),
             h('button', { type: 'button', className: 'pfd-tl-fit', onClick: handleTimelineFit, title: translate('timeline.fit') }, translate('timeline.fit')),
           ),
           h(
@@ -7896,6 +11946,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                     renderTimelineChannelRow(row.rootId, row.track, 'pose'),
                     renderTimelineChannelRow(row.rootId, row.track, 'position'),
                     renderTimelineChannelRow(row.rootId, row.track, 'rotation'),
+                    renderTimelineChannelRow(row.rootId, row.track, 'visibility'),
                   ];
                 }),
             h(
@@ -8056,6 +12107,9 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                           renderTimelineLane(trackId, 'pose', track && track.channels && track.channels.pose ? track.channels.pose.keys : [], '', () => handleTimelineRecordChannel(row.rootId, 'pose')),
                           renderTimelineLane(trackId, 'position', track && track.channels && track.channels.position ? track.channels.position.keys : [], '', () => handleTimelineRecordChannel(row.rootId, 'position')),
                           renderTimelineLane(trackId, 'rotation', track && track.channels && track.channels.rotation ? track.channels.rotation.keys : [], '', () => handleTimelineRecordChannel(row.rootId, 'rotation')),
+                          ...(track && track.channels && track.channels.visibility && track.channels.visibility.keys.length > 0
+                            ? [renderTimelineLane(trackId, 'visibility', track.channels.visibility.keys, '', null)]
+                            : []),
                         ];
                       }),
                   h(
@@ -8229,11 +12283,26 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         { key: 'align-head', className: 'pfd-subsection-label' },
         translate('align.title'),
       );
+      const options = h(
+        'div',
+        { key: 'align-options', className: 'pfd-align-options' },
+        h(Switch, {
+          checked: alignCenter,
+          onChange: handleAlignCenterChange,
+          label: translate('align.center'),
+        }),
+        h(Switch, {
+          checked: alignNormalMode === 'same',
+          onChange: handleAlignNormalChange,
+          label: translate('align.normalSameSwitch'),
+        }),
+        h('div', { key: 'align-options-hint', className: 'pfd-note' }, translate('align.optionsHint')),
+      );
       if (!first) {
         return [
           head,
+          options,
           h('div', { key: 'align-pick-hint', className: 'pfd-note' }, translate('align.pickFirstHint')),
-          h('div', { key: 'align-pick-scope', className: 'pfd-note' }, translate('align.hint')),
         ];
       }
       return [
@@ -8244,6 +12313,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           h('span', { className: 'pfd-align-selected-face' }, alignFaceLabel(first.face)),
           h('span', { className: 'pfd-align-selected-name' }, nameOf(first.partId)),
         ),
+        options,
         h('div', { key: 'align-pick-second', className: 'pfd-note' }, translate('align.pickSecond')),
         second
           ? h(
@@ -8267,9 +12337,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         }, translate('align.ground')),
         h('div', { key: 'align-direction', className: 'pfd-subsection-label' }, translate('align.direction')),
         h(React.Fragment, { key: 'align-axis' }, renderAlignAxisWidget()),
-        h('div', { key: 'align-axis-hint', className: 'pfd-note' }, translate('align.axisHint')),
-        h('div', { key: 'align-ground-hint', className: 'pfd-note' }, translate('align.groundHint')),
-        h('div', { key: 'align-scope-hint', className: 'pfd-note' }, translate('align.hint')),
         isAnimationMode ? h('div', { key: 'align-anim-hint', className: 'pfd-note' }, translate('align.animationHint')) : null,
         alignAnimating ? h('div', { key: 'align-animating', className: 'pfd-note pfd-note--warn' }, translate('align.animating')) : null,
       ];
@@ -8292,7 +12359,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
               onClick: handleSnapshotSave,
             }),
           ),
-          h('div', { className: 'pfd-note' }, translate('snapshots.shared')),
           isAnimationMode ? h('div', { className: 'pfd-note' }, translate('snapshots.animationHint')) : null,
         ),
         h(
@@ -8427,7 +12493,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                 'div',
                 null,
                 renderKv('texture-size', translate('texture.size'), Math.round(faceData.imageWidth) + ' × ' + Math.round(faceData.imageHeight)),
-                h('div', { className: 'pfd-note' }, translate('texture.faceHint.' + face)),
               )
             : h('div', { className: 'pfd-empty-panel' }, translate('texture.empty')),
           h(
@@ -8450,7 +12515,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
           ),
           textureBusy ? h('div', { className: 'pfd-note' }, translate('texture.busy')) : null,
           textureError ? h('div', { className: 'pfd-note pfd-note--warn', role: 'alert' }, textureError) : null,
-          h('div', { className: 'pfd-note' }, translate('texture.importHint')),
           hasFace
             ? h(
                 React.Fragment,
@@ -8539,9 +12603,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                       : 'texture.dragHint',
                   ),
                 ),
-                pins.length === 2
-                  ? h('div', { className: 'pfd-note' }, translate('texture.pinsTransformHint'))
-                  : null,
               )
             : null,
         ),
@@ -9019,7 +13080,11 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       ),
     );
 
-    const snapshotTimeline = workspace === 'animation' ? renderSnapshotTimeline() : null;
+    const snapshotTimeline = workspace === 'steps'
+      ? renderStepTimeline()
+      : workspace === 'animation'
+        ? renderSnapshotTimeline()
+        : null;
     const storageNotice = singleProjectMode && storageNoticeOpen
       ? h(
           'div',
@@ -9065,6 +13130,17 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
       { className: 'pfd-app' + (isAnimationMode ? ' pfd-app--animation' : '') },
       toolbar,
       storageNotice,
+      railTooltip
+        ? h(
+            'div',
+            {
+              className: 'pfd-rail-tooltip',
+              role: 'tooltip',
+              style: { left: railTooltip.left + 'px', top: railTooltip.top + 'px' },
+            },
+            railTooltip.text,
+          )
+        : null,
       h('input', {
         type: 'file',
         ref: fdmInputRef,
@@ -9074,17 +13150,23 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
         onChange: handleImportFdmFile,
       }),
       globalSettingsPopover,
+      referenceImportModal,
       h(
         'div',
         {
           className: 'pfd-main',
           style: { '--pfd-sidebar-cover': timelineCoverHeight + 'px' },
         },
-        leftPanelCollapsed ? null : leftSidebar,
+        leftPanelCollapsed ? null : (isStepsMode ? renderStepLeftSidebar() : leftSidebar),
         h(
           'div',
           { className: 'pfd-workspace' },
-          canvas,
+          h(
+            'div',
+            { className: 'pfd-stage-scroll' + (view === '3d' && stageFrame ? ' pfd-stage-scroll--fixed' : '') },
+            canvas,
+          ),
+          renderCameraTuningHud(),
         ),
         rightPanelCollapsed ? null : rightSidebar,
         snapshotTimeline
@@ -9142,7 +13224,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                   const at = (project) => Date.parse(project.lastOpenedAt || project.updatedAt || '') || 0;
                   const list = [...storageProjects]
                     .sort((a, b) => at(b) - at(a))
-                    .filter((project) => !query || String(project.name || '本地项目').toLowerCase().includes(query));
+                    .filter((project) => !query || String(project.name || translate('project.local')).toLowerCase().includes(query));
                   if (list.length === 0) return h('div', { className: 'pfd-empty-panel' }, translate('projects.empty'));
                   return list.map((project) =>
                     h(
@@ -9165,11 +13247,11 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                       h(
                         'span',
                         { className: 'pfd-project-row-main' },
-                        h('span', { className: 'pfd-project-row-name' }, project.name || '本地项目'),
+                        h('span', { className: 'pfd-project-row-name' }, project.name || translate('project.local')),
                         h(
                           'span',
                           { className: 'pfd-project-row-meta' },
-                          'r' + project.revision + ' · ' + (formatProjectWhen(project) || translate('projects.timeUnknown')),
+                          'r' + project.revision + ' · ' + (formatProjectWhen(project, locale) || translate('projects.timeUnknown')),
                         ),
                       ),
                       project.id === currentProjectId
@@ -9218,7 +13300,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                 'aria-modal': 'true',
                 'aria-label': translate('props.invertHinges'),
               },
-              h('div', { className: 'pfd-migration-title' }, translate('props.invertHinges')),
+              h(DialogHeader, { title: translate('props.invertHinges'), onClose: () => setInvertConfirmOpen(false), closeLabel: translate('common.close'), titleClass: 'pfd-migration-title' }),
               h('div', { className: 'pfd-note' }, translate('props.invertConfirm')),
               h(
                 'div',
@@ -9255,22 +13337,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                 'aria-label': translate('about.title'),
                 onClick: (event) => event.stopPropagation(),
               },
-              h('div', { className: 'pfd-calibration-title' }, translate('about.title')),
+              h(DialogHeader, { title: translate('about.title'), onClose: () => setAboutOpen(false), closeLabel: translate('common.close') }),
               h('div', { className: 'pfd-about-version' }, translate('about.version') + ' v' + APP_VERSION),
               h('p', { className: 'pfd-about-description' }, translate('about.description')),
               h(
                 'div',
                 { className: 'pfd-about-meta' },
                 h('span', null, translate('about.author') + '：' + translate('about.authorName')),
-              ),
-              h(
-                'div',
-                { className: 'pfd-calibration-actions' },
-                h(
-                  'button',
-                  { type: 'button', className: 'pfd-btn pfd-btn--active', onClick: () => setAboutOpen(false) },
-                  translate('about.close'),
-                ),
               ),
             ),
           )
@@ -9300,7 +13373,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                 'aria-modal': 'true',
                 'aria-label': translate('calibration.title'),
               },
-              h('div', { className: 'pfd-calibration-title' }, translate('calibration.title')),
+              h(DialogHeader, { title: translate('calibration.title'), onClose: handleCalibrationCancel, closeLabel: translate('common.close') }),
               h('div', { className: 'pfd-note' }, translate('calibration.hint')),
               h(
                 'div',
@@ -9354,6 +13427,14 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                     setCalibrationDistance(event.target.value);
                     setCalibrationError('');
                   },
+                  onKeyDown: (event) => {
+                    if (event.key !== 'Escape') return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setCalibrationDistance('');
+                    setCalibrationError('');
+                    runAction(store, () => store.actions.cancelCalibration());
+                  },
                   'aria-label': translate('calibration.distance'),
                 }),
                 h(
@@ -9406,7 +13487,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                 'aria-label': translate('file.renameTitle'),
                 onClick: (event) => event.stopPropagation(),
               },
-              h('div', { className: 'pfd-calibration-title' }, translate('file.renameTitle')),
+              h(DialogHeader, { title: translate('file.renameTitle'), onClose: handleCancelRenameProject, closeLabel: translate('common.close') }),
               h(
                 'label',
                 { className: 'pfd-project-name-field' },
@@ -9461,7 +13542,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                 'aria-modal': 'true',
                 'aria-label': translate('fdm.import'),
               },
-              h('div', { className: 'pfd-calibration-title' }, translate('fdm.import')),
+              h(DialogHeader, { title: translate('fdm.import'), onClose: () => setFdmImportConfirmOpen(false), closeLabel: translate('common.close') }),
               h(
                 'div',
                 { className: 'pfd-note' },
@@ -9485,6 +13566,45 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
             ),
           )
         : null,
+      snapshot.assembleRebindPrompt
+        ? h(
+            'div',
+            { className: 'pfd-calibration-backdrop', role: 'presentation' },
+            h(
+              'div',
+              {
+                className: 'pfd-calibration-dialog',
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': translate('assemble.rebindTitle'),
+              },
+              h(DialogHeader, { title: translate('assemble.rebindTitle'), onClose: () => runAction(store, () => store.actions.resolveAssembleRebind('cancel')), closeLabel: translate('common.close') }),
+              h(
+                'div',
+                { className: 'pfd-note' },
+                translate('assemble.rebindNote', {
+                  child: snapshot.assembleRebindPrompt.childId,
+                  parent: snapshot.assembleRebindPrompt.parentId,
+                  oldParent: snapshot.assembleRebindPrompt.oldParentId,
+                }),
+              ),
+              h(
+                'div',
+                { className: 'pfd-actions' },
+                h(ToolButton, {
+                  key: 'assemble-rebind-confirm',
+                  label: translate('assemble.rebindConfirm', { parent: snapshot.assembleRebindPrompt.parentId }),
+                  onClick: () => runAction(store, () => store.actions.resolveAssembleRebind('confirm')),
+                }),
+                h(ToolButton, {
+                  key: 'assemble-rebind-cancel',
+                  label: translate('common.cancel'),
+                  onClick: () => runAction(store, () => store.actions.resolveAssembleRebind('cancel')),
+                }),
+              ),
+            ),
+          )
+        : null,
       newProjectConfirmOpen
         ? h(
             'div',
@@ -9501,15 +13621,15 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                     : singleProjectMode ? 'file.resetTitle' : 'file.newTitle',
                 ),
               },
-              h(
-                'div',
-                { className: 'pfd-calibration-title' },
-                translate(
+              h(DialogHeader, {
+                title: translate(
                   projectDialogKind === 'saveAs'
                     ? 'file.saveAsTitle'
                     : singleProjectMode ? 'file.resetTitle' : 'file.newTitle',
                 ),
-              ),
+                onClose: handleCancelNewProject,
+                closeLabel: translate('common.close'),
+              }),
               h(
                 'div',
                 { className: 'pfd-note' },
@@ -9548,7 +13668,6 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                   },
                   'aria-label': translate('file.projectName'),
                 }),
-                h('span', { className: 'pfd-note' }, translate('file.projectNameHint')),
               ),
               h(
                 'div',
@@ -9584,7 +13703,7 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                 'aria-modal': 'true',
                 'aria-label': translate('timeline.copyFreePoseTitle'),
               },
-              h('div', { className: 'pfd-calibration-title' }, translate('timeline.copyFreePoseTitle')),
+              h(DialogHeader, { title: translate('timeline.copyFreePoseTitle'), onClose: handleCancelCopyFreePose, closeLabel: translate('common.close') }),
               h('div', { className: 'pfd-note' }, translate('timeline.copyFreePoseConfirm')),
               h(
                 'div',
@@ -9606,6 +13725,577 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
                   label: translate('timeline.copyFreePoseAction'),
                   onClick: handleConfirmCopyFreePose,
                   active: true,
+                }),
+              ),
+            ),
+          )
+        : null,
+      stepMoveWarning
+        ? h(
+            'div',
+            {
+              className: 'pfd-calibration-backdrop',
+              role: 'presentation',
+              onPointerDown: (event) => {
+                if (event.target === event.currentTarget) setStepMoveWarning(null);
+              },
+            },
+            h(
+              'div',
+              {
+                className: 'pfd-calibration-dialog',
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': translate('steps.invalidOrderTitle'),
+              },
+              h(DialogHeader, { title: translate('steps.invalidOrderTitle'), onClose: () => setStepMoveWarning(null), closeLabel: translate('common.close') }),
+              h('div', { className: 'pfd-note' },
+                translate('steps.invalidOrderMessage', { group: nameOf(stepMoveWarning) })),
+              h(
+                'div',
+                { className: 'pfd-confirm-actions' },
+                h(ToolButton, {
+                  key: 'dismiss-step-move-warning',
+                  label: translate('common.confirm'),
+                  onClick: () => setStepMoveWarning(null),
+                  active: true,
+                }),
+              ),
+            ),
+          )
+        : null,
+      stepPosePrompt
+        ? h(
+            'div',
+            {
+              className: 'pfd-calibration-backdrop',
+              role: 'presentation',
+              onPointerDown: (event) => {
+                if (event.target === event.currentTarget) handleStepPosePromptCancel();
+              },
+            },
+            h(
+              'div',
+              {
+                className: 'pfd-calibration-dialog',
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': translate('steps.posePromptTitle'),
+              },
+              h(DialogHeader, { title: translate('steps.posePromptTitle'), onClose: handleStepPosePromptCancel, closeLabel: translate('common.close') }),
+              h('div', { className: 'pfd-note' },
+                translate('steps.posePromptMessage', { label: stepPosePrompt.label })),
+              h(
+                'div',
+                { className: 'pfd-confirm-actions' },
+                h(ToolButton, {
+                  key: 'cancel-step-pose-update',
+                  label: translate('steps.posePromptKeep'),
+                  onClick: handleStepPosePromptCancel,
+                }),
+                h(ToolButton, {
+                  key: 'confirm-step-pose-update',
+                  label: translate('steps.posePromptAction'),
+                  onClick: handleStepPosePromptConfirm,
+                  active: true,
+                }),
+              ),
+            ),
+          )
+        : null,
+      stepRemoveGroupConfirm
+        ? h(
+            'div',
+            {
+              className: 'pfd-calibration-backdrop',
+              role: 'presentation',
+              onPointerDown: (event) => {
+                if (event.target === event.currentTarget) handleStepRemoveGroupCancel();
+              },
+            },
+            h(
+              'div',
+              {
+                className: 'pfd-calibration-dialog',
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': translate('steps.removeGroupTitle', { group: nameOf(stepRemoveGroupConfirm) }),
+              },
+              h(DialogHeader, {
+                title: translate('steps.removeGroupTitle', { group: nameOf(stepRemoveGroupConfirm) }),
+                onClose: handleStepRemoveGroupCancel,
+                closeLabel: translate('common.close'),
+              }),
+              h('div', { className: 'pfd-note' }, translate('steps.removeGroupMessage')),
+              h(
+                'div',
+                { className: 'pfd-confirm-actions' },
+                h(ToolButton, {
+                  key: 'cancel-remove-group',
+                  label: translate('common.cancel'),
+                  onClick: handleStepRemoveGroupCancel,
+                }),
+                h(ToolButton, {
+                  key: 'confirm-remove-group',
+                  label: translate('steps.removeGroupAction'),
+                  onClick: handleStepRemoveGroupConfirm,
+                  danger: true,
+                }),
+              ),
+            ),
+          )
+        : null,
+      stepClearConfirmOpen
+        ? h(
+            'div',
+            {
+              className: 'pfd-calibration-backdrop',
+              role: 'presentation',
+              onPointerDown: (event) => {
+                if (event.target === event.currentTarget) handleStepClearCancel();
+              },
+            },
+            h(
+              'div',
+              {
+                className: 'pfd-calibration-dialog',
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': translate('steps.clearTitle'),
+              },
+              h(DialogHeader, { title: translate('steps.clearTitle'), onClose: handleStepClearCancel, closeLabel: translate('common.close') }),
+              h('div', { className: 'pfd-note' },
+                translate('steps.clearConfirm', { count: String(stepAnimation.frames.length) })),
+              h('div', { className: 'pfd-note' }, translate('steps.clearNote')),
+              h(
+                'div',
+                { className: 'pfd-confirm-actions' },
+                h(ToolButton, {
+                  key: 'cancel-clear-steps',
+                  label: translate('common.cancel'),
+                  onClick: handleStepClearCancel,
+                }),
+                h(ToolButton, {
+                  key: 'confirm-clear-steps',
+                  label: translate('steps.clearAction'),
+                  onClick: handleStepClearConfirm,
+                  danger: true,
+                }),
+              ),
+            ),
+          )
+        : null,
+      installGuideOpen
+        ? h(
+            'div',
+            {
+              className: 'pfd-calibration-backdrop',
+              role: 'presentation',
+              onPointerDown: (event) => {
+                if (event.target === event.currentTarget && !installGuideBusy) setInstallGuideOpen(false);
+              },
+            },
+            h(
+              'div',
+              {
+                className: 'pfd-calibration-dialog pfd-install-guide-dialog',
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': translate('steps.guideTitle'),
+                onPointerDown: (event) => event.stopPropagation(),
+              },
+              h(DialogHeader, { title: translate('steps.guideTitle'), onClose: handleInstallGuideClose, closeLabel: translate('common.close'), disabled: installGuideBusy }),
+              h('div', { className: 'pfd-note' }, translate('steps.guideHint')),
+              h(
+                'div',
+                { className: 'pfd-install-guide-modes', role: 'radiogroup', 'aria-label': translate('steps.guideModeLabel') },
+                [
+                  ['zip', 'steps.guideModeZip'],
+                  ['pdf', 'steps.guideModePdf'],
+                  ['video', 'steps.guideModeVideo'],
+                ].map(([modeKey, labelKey]) =>
+                  h(
+                    'button',
+                    {
+                      key: modeKey,
+                      type: 'button',
+                      role: 'radio',
+                      'aria-checked': installGuideMode === modeKey ? 'true' : 'false',
+                      className: 'pfd-install-guide-mode' + (installGuideMode === modeKey ? ' pfd-install-guide-mode--active' : ''),
+                      disabled: installGuideBusy,
+                      onClick: () => handleInstallGuideModeSelect(modeKey),
+                    },
+                    translate(labelKey),
+                  ),
+                ),
+              ),
+              h(
+                'div',
+                { className: 'pfd-note pfd-install-guide-mode-hint' },
+                translate(
+                  installGuideMode === 'video'
+                    ? 'steps.guideModeVideoHint'
+                    : installGuideMode === 'pdf'
+                      ? 'steps.guideModePdfHint'
+                      : 'steps.guideModeZipHint',
+                ),
+              ),
+              installGuideMode === 'video'
+                ? h(
+                    'div',
+                    { className: 'pfd-install-guide-video-options' },
+                    h('div', { className: 'pfd-install-guide-source-title' }, translate('steps.guideVideoFormatLabel')),
+                    h(
+                      'div',
+                      { className: 'pfd-install-guide-mode-row', role: 'radiogroup', 'aria-label': translate('steps.guideVideoFormatLabel') },
+                      [
+                        ['mp4', 'steps.guideVideoFormatMp4'],
+                        ['webm', 'steps.guideVideoFormatWebm'],
+                      ].map(([formatKey, labelKey]) => {
+                        const unsupported = formatKey === 'mp4' && installGuideMp4Supported === false && installGuideLocalMp4Supported === false;
+                        return h(
+                          'button',
+                          {
+                            key: formatKey,
+                            type: 'button',
+                            role: 'radio',
+                            'aria-checked': installGuideVideoFormat === formatKey ? 'true' : 'false',
+                            className: 'pfd-install-guide-mode' + (installGuideVideoFormat === formatKey ? ' pfd-install-guide-mode--active' : ''),
+                            disabled: installGuideBusy || unsupported,
+                            title: unsupported ? translate('steps.guideVideoMp4Unavailable') : undefined,
+                            onClick: () => setInstallGuideVideoFormat(formatKey),
+                          },
+                          translate(labelKey),
+                        );
+                      }),
+                    ),
+                    installGuideMp4Supported === false
+                      ? h(
+                          'div',
+                          { className: 'pfd-note pfd-install-guide-video-hint' },
+                          translate(installGuideLocalMp4Supported === true ? 'steps.guideVideoMp4FallbackHint' : 'steps.guideVideoMp4Unavailable'),
+                        )
+                      : null,
+                    h(
+                      'div',
+                      { className: 'pfd-install-guide-video-speed' },
+                      renderSliderBlock(
+                        'guide-video-speed',
+                        translate('steps.guideVideoSpeed'),
+                        normalizeInstallGuideVideoSpeed(installGuideVideoSpeed).toFixed(1) + '×',
+                        {
+                          min: INSTALL_GUIDE_VIDEO_SPEED_MIN,
+                          max: INSTALL_GUIDE_VIDEO_SPEED_MAX,
+                          step: INSTALL_GUIDE_VIDEO_SPEED_STEP,
+                          value: installGuideVideoSpeed,
+                          disabled: installGuideBusy,
+                          onChange: (event) => setInstallGuideVideoSpeed(normalizeInstallGuideVideoSpeed(event.target.value)),
+                          'aria-label': translate('steps.guideVideoSpeed'),
+                        },
+                      ),
+                    ),
+                    h('div', { className: 'pfd-note pfd-install-guide-speed-hint' }, translate('steps.guideVideoSpeedHint')),
+
+                    h(
+                      'div',
+                      { className: 'pfd-install-guide-video-cover' },
+                      h(
+                        'div',
+                        { className: 'pfd-install-guide-cover-head' },
+                        h(Switch, {
+                          checked: installGuideCoverEnabled,
+                          disabled: installGuideBusy,
+                          onChange: handleInstallGuideCoverToggle,
+                          label: translate('steps.guideVideoCover'),
+                          ariaLabel: translate('steps.guideVideoCover'),
+                        }),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'pfd-btn pfd-install-guide-cover-current',
+                            disabled: installGuideBusy,
+                            onClick: handleInstallGuideCoverUseCurrent,
+                          },
+                          translate('steps.guideVideoCoverUseCurrent'),
+                        ),
+                      ),
+                      installGuideCoverEnabled
+                        ? h(
+                            'div',
+                            { className: 'pfd-install-guide-cover-editor' },
+                            h(
+                              'div',
+                              { className: 'pfd-install-guide-cover-preview' },
+                              installGuideCoverPreview
+                                ? h('img', {
+                                    src: installGuideCoverPreview,
+                                    alt: translate('steps.guideVideoCoverPreview'),
+                                  })
+                                : h(
+                                    'span',
+                                    { className: 'pfd-install-guide-cover-preview-empty' },
+                                    installGuideCoverPreviewBusy
+                                      ? translate('steps.guideVideoCoverPreviewLoading')
+                                      : translate('steps.guideVideoCoverPreview'),
+                                  ),
+                            ),
+                            h(
+                              'div',
+                              { className: 'pfd-install-guide-cover-fields' },
+                              renderSliderBlock(
+                                'guide-video-cover-time',
+                                translate('steps.guideVideoCoverTime'),
+                                installGuideCoverTimeValue.toFixed(2) + 's',
+                                {
+                                  min: 0,
+                                  max: Math.max(0.01, stepTotalDuration),
+                                  step: 0.01,
+                                  value: installGuideCoverTimeValue,
+                                  disabled: installGuideBusy,
+                                  onChange: (event) => handleInstallGuideCoverTimeChange(event.target.value),
+                                  'aria-label': translate('steps.guideVideoCoverTime'),
+                                },
+                              ),
+                              h(
+                                'div',
+                                { className: 'pfd-note pfd-install-guide-cover-hint' },
+                                translate('steps.guideVideoCoverHint', {
+                                  cover: INSTALL_GUIDE_VIDEO_COVER_SECONDS.toFixed(1),
+                                }),
+                              ),
+                              h(
+                                'div',
+                                { className: 'pfd-note pfd-install-guide-cover-hint' },
+                                translate('steps.guideVideoCoverOutput', {
+                                  time: installGuideCoverOutputTime.toFixed(2),
+                                }),
+                              ),
+                            ),
+                          )
+                        : null,
+                    ),
+                  )
+                : null,
+              installGuideMode !== 'video'
+                ? h(
+                    'div',
+                    { className: 'pfd-install-guide-sources', role: 'radiogroup', 'aria-label': translate('steps.guideSourceLabel') },
+                    h('div', { className: 'pfd-install-guide-source-title' }, translate('steps.guideSourceLabel')),
+                    h(
+                      'div',
+                      { className: 'pfd-install-guide-mode-row' },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          role: 'radio',
+                          'aria-checked': installGuideSource === 'auto' ? 'true' : 'false',
+                          className: 'pfd-install-guide-mode' + (installGuideSource === 'auto' ? ' pfd-install-guide-mode--active' : ''),
+                          disabled: installGuideBusy,
+                          onClick: () => setInstallGuideSource('auto'),
+                        },
+                        translate('steps.guideSourceAuto'),
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          role: 'radio',
+                          'aria-checked': installGuideSource === 'photos' ? 'true' : 'false',
+                          className: 'pfd-install-guide-mode' + (installGuideSource === 'photos' ? ' pfd-install-guide-mode--active' : ''),
+                          disabled: installGuideBusy || stepPhotos.length === 0,
+                          title: stepPhotos.length === 0 ? translate('steps.guideSourcePhotosEmpty') : translate('steps.guideSourcePhotosHint'),
+                          onClick: () => setInstallGuideSource('photos'),
+                        },
+                        translate('steps.guideSourcePhotosCount', { count: String(stepPhotos.length) }),
+                      ),
+                    ),
+                    installGuideSource === 'photos' && stepPhotos.length === 0
+                      ? h('div', { className: 'pfd-note pfd-install-guide-warning', role: 'status' }, translate('steps.guideSourcePhotosEmpty'))
+                      : null,
+                  )
+                : null,
+              h(
+                'div',
+                { className: 'pfd-install-guide-background' },
+                h('div', { className: 'pfd-install-guide-source-title' }, translate('steps.guideBackgroundLabel')),
+                h(
+                  'div',
+                  { className: 'pfd-guide-bg-options', role: 'radiogroup', 'aria-label': translate('steps.guideBackgroundLabel') },
+                  h(
+                    'div',
+                    { className: 'pfd-guide-bg-option' + (installGuideBackground.mode === 'original' ? ' pfd-guide-bg-option--selected' : '') },
+                    h('button', {
+                      type: 'button',
+                      role: 'radio',
+                      'aria-checked': installGuideBackground.mode === 'original' ? 'true' : 'false',
+                      className: 'pfd-guide-bg-swatch pfd-guide-bg-swatch--original' + (installGuideBackground.mode === 'original' ? ' pfd-guide-bg-swatch--selected' : ''),
+                      style: { background: stepCanvasBackground() },
+                      disabled: installGuideBusy,
+                      title: translate('steps.guideBackgroundOriginal'),
+                      'aria-label': translate('steps.guideBackgroundOriginal'),
+                      onClick: () => setInstallGuideBackground((previous) => ({ ...previous, mode: 'original' })),
+                    }),
+                    h('span', { className: 'pfd-guide-bg-caption' }, translate('steps.guideBackgroundOriginal')),
+                  ),
+                  h(
+                    'div',
+                    { className: 'pfd-guide-bg-option' + (installGuideBackground.mode === 'color' ? ' pfd-guide-bg-option--selected' : '') },
+                    h(ColorEditor, {
+                      face: 'guide-background',
+                      label: translate('steps.guideBackgroundColorLabel'),
+                      value: installGuideBackground.color,
+                      onChange: (hex) => setInstallGuideBackground((previous) => ({ ...previous, color: hex })),
+                      t: translate,
+                      swatchOnly: true,
+                      swatchClassName: 'pfd-guide-bg-swatch pfd-guide-bg-swatch--color' + (installGuideBackground.mode === 'color' ? ' pfd-guide-bg-swatch--selected' : ''),
+                      swatchRole: 'radio',
+                      swatchChecked: installGuideBackground.mode === 'color',
+                      swatchDisabled: installGuideBusy,
+                      onActivate: () => setInstallGuideBackground((previous) => ({ ...previous, mode: 'color' })),
+                    }),
+                    h('span', { className: 'pfd-guide-bg-caption' }, translate('steps.guideBackgroundColor')),
+                  ),
+                  h(
+                    'div',
+                    { className: 'pfd-guide-bg-option' + (installGuideBackground.mode === 'transparent' ? ' pfd-guide-bg-option--selected' : '') },
+                    h('button', {
+                      type: 'button',
+                      role: 'radio',
+                      'aria-checked': installGuideBackground.mode === 'transparent' ? 'true' : 'false',
+                      className: 'pfd-guide-bg-swatch pfd-guide-bg-swatch--transparent' + (installGuideBackground.mode === 'transparent' ? ' pfd-guide-bg-swatch--selected' : ''),
+                      disabled: installGuideBusy || installGuideMode !== 'zip',
+                      title: installGuideMode !== 'zip' ? translate('steps.guideBackgroundTransparentUnsupported') : translate('steps.guideBackgroundTransparent'),
+                      'aria-label': translate('steps.guideBackgroundTransparent'),
+                      onClick: () => setInstallGuideBackground((previous) => ({ ...previous, mode: 'transparent' })),
+                    }),
+                    h('span', { className: 'pfd-guide-bg-caption' }, translate('steps.guideBackgroundTransparent')),
+                  ),
+                ),
+                installGuideBackground.mode === 'transparent'
+                  ? h('div', { className: 'pfd-note pfd-install-guide-background-hint' }, translate('steps.guideBackgroundTransparentHint'))
+                  : null,
+              ),
+              !viewfinderVisible || !viewfinderRect
+                ? h(
+                    'div',
+                    { className: 'pfd-note pfd-install-guide-warning', role: 'status' },
+                    translate('steps.guideNeedViewfinder'),
+                  )
+                : null,
+              installGuideBusy
+                ? h(
+                    'div',
+                    { className: 'pfd-install-guide-progress', role: 'status' },
+                    h('div', { className: 'pfd-install-guide-progress-text' }, installGuideProgressText),
+                    h(
+                      'div',
+                      { className: 'pfd-install-guide-progress-track' },
+                      h('div', {
+                        className: 'pfd-install-guide-progress-bar',
+                        style: { width: installGuidePercent + '%' },
+                      }),
+                    ),
+                  )
+                : null,
+              h(
+                'div',
+                { className: 'pfd-confirm-actions' },
+                installGuideBusy
+                  ? h(ToolButton, {
+                      key: 'guide-cancel',
+                      label: translate('steps.guideCancel'),
+                      onClick: handleInstallGuideCancel,
+                    })
+                  : null,
+                h(ToolButton, {
+                  key: 'guide-run',
+                  label: translate('steps.guideStart'),
+                  onClick: handleInstallGuideRun,
+                  disabled: installGuideBusy
+                    || !viewfinderVisible
+                    || !viewfinderRect
+                    || stepAnimation.frames.length === 0
+                    || (installGuideMode !== 'video' && installGuideSource === 'photos' && stepPhotos.length === 0)
+                    || (installGuideMode === 'video' && installGuideVideoFormat === 'mp4' && installGuideMp4Supported === false && installGuideLocalMp4Supported === false),
+                }),
+              ),
+            ),
+          )
+        : null,
+      stepPhotoPreview
+        ? h(
+            'div',
+            {
+              className: 'pfd-calibration-backdrop',
+              role: 'presentation',
+              onPointerDown: (event) => {
+                if (event.target === event.currentTarget) setStepPhotoPreview(null);
+              },
+            },
+            h(
+              'div',
+              {
+                className: 'pfd-calibration-dialog pfd-step-photo-preview-dialog',
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': translate('steps.photoPreview'),
+                onPointerDown: (event) => event.stopPropagation(),
+              },
+              h(DialogHeader, { title: translate('steps.photoPreview'), onClose: () => setStepPhotoPreview(null), closeLabel: translate('common.close') }),
+              h('div', { className: 'pfd-note' },
+                translate('steps.photoPreviewHint', { time: Number(stepPhotoPreview.time).toFixed(2) })),
+              h('div', { className: 'pfd-step-photo-preview-image' },
+                h('img', { src: stepPhotoPreview.dataUrl, alt: translate('steps.photoPreview') })),
+              h(
+                'div',
+                { className: 'pfd-confirm-actions' },
+                h(ToolButton, {
+                  key: 'step-photo-download',
+                  label: translate('steps.photoDownload'),
+                  title: translate('steps.photoDownloadTitle'),
+                  onClick: handleStepPhotoDownload,
+                }),
+              ),
+            ),
+          )
+        : null,
+      stepPhotoClearConfirm
+        ? h(
+            'div',
+            {
+              className: 'pfd-calibration-backdrop',
+              role: 'presentation',
+              onPointerDown: (event) => {
+                if (event.target === event.currentTarget) handleStepPhotoClearCancel();
+              },
+            },
+            h(
+              'div',
+              {
+                className: 'pfd-calibration-dialog',
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': translate('steps.clearPhotosTitle'),
+                onPointerDown: (event) => event.stopPropagation(),
+              },
+              h(DialogHeader, { title: translate('steps.clearPhotosTitle'), onClose: handleStepPhotoClearCancel, closeLabel: translate('common.close') }),
+              h('div', { className: 'pfd-note' },
+                translate('steps.clearPhotosConfirm', { count: String(stepPhotos.length) })),
+              h(
+                'div',
+                { className: 'pfd-confirm-actions' },
+                h(ToolButton, {
+                  key: 'step-photo-clear-cancel',
+                  label: translate('common.cancel'),
+                  onClick: handleStepPhotoClearCancel,
+                }),
+                h(ToolButton, {
+                  key: 'step-photo-clear-confirm',
+                  label: translate('steps.clearPhotos'),
+                  onClick: handleStepPhotoClearConfirm,
+                  danger: true,
                 }),
               ),
             ),

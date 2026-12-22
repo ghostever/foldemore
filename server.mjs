@@ -13,12 +13,31 @@
  */
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createWriteStream } from 'node:fs';
 import { readFile, writeFile, mkdir, readdir, rm, stat, rename } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), 'standalone');
 const appRoot = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+
+function resolveFfmpegPath() {
+  if (typeof process.env.FFMPEG_PATH === 'string' && process.env.FFMPEG_PATH.trim()) return process.env.FFMPEG_PATH.trim();
+  try {
+    const install = require('@ffmpeg-installer/ffmpeg');
+    if (install && typeof install.path === 'string' && install.path) return install.path;
+  } catch {
+    /* 没有平台 ffmpeg 包时退回系统 PATH。 */
+  }
+  return 'ffmpeg';
+}
+const ffmpegPath = resolveFfmpegPath();
+let ffmpegProbePromise = null;
 
 function argValue(flag) {
   const index = process.argv.indexOf(flag);
@@ -39,6 +58,7 @@ const projectsDir = path.join(dataDir, 'projects');
 const assetsDir = path.join(dataDir, 'assets');
 const REVISION_LIMIT = 50;
 const MAX_JSON_BODY = 32 * 1024 * 1024;
+const MAX_VIDEO_UPLOAD = 512 * 1024 * 1024;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -281,12 +301,186 @@ async function readRevision(id, revision) {
   return doc && doc.id === id ? doc : null;
 }
 
+async function probeFfmpeg() {
+  if (ffmpegProbePromise) return ffmpegProbePromise;
+  ffmpegProbePromise = new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timer = null;
+    let child = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    try {
+      child = spawn(ffmpegPath, ['-hide_banner', '-encoders'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      finish({ available: false, reason: 'spawn-failed', message: error && error.message ? error.message : String(error) });
+      return;
+    }
+    timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* 忽略 */ }
+      finish({ available: false, reason: 'probe-timeout' });
+    }, 8000);
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+      if (stdout.length > 2000000) stdout = stdout.slice(-2000000);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+      if (stderr.length > 4000) stderr = stderr.slice(-4000);
+    });
+    child.on('error', (error) => {
+      finish({ available: false, reason: 'spawn-failed', message: error && error.message ? error.message : String(error) });
+    });
+    child.on('close', (code) => {
+      const hasX264 = code === 0 && /(?:^|\s)libx264(?:\s|$)/m.test(stdout);
+      finish({
+        available: code === 0 && hasX264,
+        encoder: hasX264 ? 'libx264' : null,
+        reason: code !== 0 ? 'ffmpeg-failed' : (hasX264 ? null : 'libx264-missing'),
+        ...(code !== 0 && stderr ? { message: stderr.trim().slice(-1000) } : {}),
+      });
+    });
+  });
+  return ffmpegProbePromise;
+}
+
+function runFfmpegTranscode(input, output, res) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(ffmpegPath, [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-i', input,
+        '-an',
+        '-vf', 'scale=ceil(iw/2)*2:ceil(ih/2)*2:flags=lanczos',
+        '-c:v', 'libx264',
+        '-preset', 'veryfast',
+        '-crf', '20',
+        '-pix_fmt', 'yuv420p',
+        '-movflags', '+faststart',
+        output,
+      ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    } catch (error) {
+      reject(Object.assign(new Error('ffmpeg-spawn-failed'), { code: 'ffmpeg-spawn', cause: error }));
+      return;
+    }
+    let stderr = '';
+    let settled = false;
+    const onResponseClose = () => {
+      if (!res.writableEnded) {
+        try { child.kill('SIGKILL'); } catch { /* 忽略 */ }
+      }
+    };
+    res.once('close', onResponseClose);
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      res.off('close', onResponseClose);
+      if (error) reject(error);
+      else resolve();
+    };
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+      if (stderr.length > 8000) stderr = stderr.slice(-8000);
+    });
+    child.on('error', (error) => finish(Object.assign(new Error('ffmpeg-spawn-failed'), { code: 'ffmpeg-spawn', cause: error })));
+    child.on('close', (code) => {
+      if (code === 0) finish();
+      else finish(Object.assign(new Error(stderr.trim() || 'ffmpeg-failed'), { code: 'ffmpeg-failed' }));
+    });
+  });
+}
+
+async function handleTranscodeMp4(req, res) {
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  if (!contentType.startsWith('video/webm')) {
+    sendJson(res, 415, { error: 'unsupported-media-type' });
+    return;
+  }
+  const declared = Number(req.headers['content-length'] || 0);
+  if (Number.isFinite(declared) && declared > MAX_VIDEO_UPLOAD) {
+    sendJson(res, 413, { error: 'body-too-large' });
+    return;
+  }
+  const capability = await probeFfmpeg();
+  if (!capability.available) {
+    sendJson(res, 503, { error: 'ffmpeg-unavailable', reason: capability.reason || 'unavailable' });
+    return;
+  }
+  const tmpDir = path.join(dataDir, 'tmp');
+  await mkdir(tmpDir, { recursive: true });
+  const token = crypto.randomUUID();
+  const input = path.join(tmpDir, `video-${token}.webm`);
+  const output = path.join(tmpDir, `video-${token}.mp4`);
+  try {
+    let received = 0;
+    const counter = new Transform({
+      transform(chunk, encoding, callback) {
+        received += chunk.length;
+        if (received > MAX_VIDEO_UPLOAD) {
+          const error = new Error('body-too-large');
+          error.code = 'body-too-large';
+          callback(error);
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
+    await pipeline(req, counter, createWriteStream(input));
+    if (received === 0) {
+      sendJson(res, 400, { error: 'empty-video' });
+      return;
+    }
+    await runFfmpegTranscode(input, output, res);
+    const body = await readFile(output);
+    res.writeHead(200, {
+      'Content-Type': 'video/mp4',
+      'Content-Length': body.length,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': 'attachment; filename="install-guide.mp4"',
+    });
+    res.end(body);
+  } catch (error) {
+    const code = error && error.code;
+    if (res.headersSent) {
+      try { res.destroy(); } catch { /* 忽略 */ }
+      return;
+    }
+    if (code === 'body-too-large') {
+      sendJson(res, 413, { error: 'body-too-large' });
+      return;
+    }
+    console.error('[paper-fold] 本机 MP4 转码失败：', error && error.message ? error.message : error);
+    sendJson(res, 500, { error: 'transcode-failed', message: error && error.message ? String(error.message).slice(0, 1000) : 'transcode-failed' });
+  } finally {
+    await rm(input, { force: true }).catch(() => {});
+    await rm(output, { force: true }).catch(() => {});
+  }
+}
+
 async function handleApi(req, res, url) {
   const pathname = url.pathname;
   const method = req.method || 'GET';
 
   if (pathname === '/api/health' && (method === 'GET' || method === 'HEAD')) {
     sendJson(res, 200, { ok: true, dataDir, version: VERSION });
+    return true;
+  }
+
+  if (pathname === '/api/video/capabilities' && method === 'GET') {
+    const capability = await probeFfmpeg();
+    sendJson(res, 200, { available: capability.available === true, encoder: capability.encoder || null });
+    return true;
+  }
+
+  if (pathname === '/api/video/transcode-mp4' && method === 'POST') {
+    await handleTranscodeMp4(req, res);
     return true;
   }
 

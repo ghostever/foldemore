@@ -334,6 +334,31 @@ test('hole ring chamfer moves into the material, away from the hole', () => {
   }
 });
 
+test('薄壁上的双面铰链切角不会把孔环推出外环而填孔', () => {
+  // 外环右边 x=100，孔右边 x=95，只有 5 宽的薄壁；厚度 3、45° 切角时
+  // 两侧若各内缩 3，孔环会越过外环，earcut 会把孔当成新的外轮廓并把原孔填住。
+  const outer = square(0, 0, 100);
+  const hole = [[20, 30], [95, 30], [95, 70], [20, 70]];
+  const rings = [outer, hole];
+  const options = {
+    bevelAngleDeg: 45,
+    bevelRimSegments: [
+      { a: [95, 70], b: [95, 30], side: 'a', angle: 45 },
+      { a: [100, 0], b: [100, 100], side: 'a', angle: 45 },
+    ],
+  };
+  const cut = buildHingeCutRings(rings, 3, options);
+  for (const p of cut.bRings[1]) {
+    assert.equal(pointInRing(p, cut.bRings[0]), true, `孔环点 ${p} 不应越过外环`);
+  }
+  const solid = buildThicknessGeometry(rings, 3, undefined, options);
+  assertIndicesValid(solid.positions, solid.indices);
+  const counts = edgeUseCounts(solid.positions, solid.indices);
+  for (const [edge, count] of counts) {
+    if (count !== 2) assert.fail(`edge ${edge} is shared by ${count} triangles`);
+  }
+});
+
 test('凹多边形（U 形）切角内移到材料里，不会切进缺口', () => {
   // 凹口两侧是 x=40 / x=60 的竖壁，材料在缺口外侧。
   // 旧实现用“远离环心”判断方向，而 U 形的环心落在缺口里，会把方向判反。
