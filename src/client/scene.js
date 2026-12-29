@@ -4217,6 +4217,7 @@ export function createScene({
     const recs = dragState.recs || [];
     if (recs.length === 0) return;
     let pre;
+    let preFree = null;
     if (dragState.kind === 'translate') {
       const s = closestAxisParam(raycaster.ray, dragState.center, dragState.axisDir);
       if (s === null) return;
@@ -4246,12 +4247,21 @@ export function createScene({
       _fgM2.makeTranslation(-dragState.center.x, -dragState.center.y, -dragState.center.z);
       _fgM3.makeTranslation(dragState.center.x, dragState.center.y, dragState.center.z);
       pre = new THREE.Matrix4().multiplyMatrices(_fgM3, _fgM1).multiply(_fgM2);
+      // 手柄中心在“世界矩阵”里（已叠加 worldOffset），而 freeMatrix 存储的是叠加前的自由矩阵。
+      // 旋转 freeMatrix 必须把 pre 共轭到同一坐标系，否则非零 worldOffset 会让根节点绕错点转动。
+      const offset = normalizeWorldOffset(currentState && currentState.worldOffset);
+      if (offset[0] || offset[1] || offset[2]) {
+        preFree = new THREE.Matrix4()
+          .makeTranslation(-offset[0], -offset[1], -offset[2])
+          .multiply(pre)
+          .multiply(new THREE.Matrix4().makeTranslation(offset[0], offset[1], offset[2]));
+      }
     }
     const entries = [];
     for (let i = 0; i < recs.length; i += 1) {
       const rec = recs[i];
       const partId = dragState.rootIds[i];
-      const newFree = new THREE.Matrix4().multiplyMatrices(pre, dragState.startFreeMatrices[i]);
+      const newFree = new THREE.Matrix4().multiplyMatrices(preFree || pre, dragState.startFreeMatrices[i]);
       const newWorld = new THREE.Matrix4().multiplyMatrices(pre, dragState.startWorldMatrices[i]);
       entries.push({ partId, matrix: newFree.toArray(), world: newWorld });
     }

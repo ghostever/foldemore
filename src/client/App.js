@@ -1765,9 +1765,13 @@ export function createApp({ ctx, store, t, storageMode = null, initialProjectId 
     const viewfinderConfig = viewfinderConfigs[viewfinderWorkspace] || DEFAULT_VIEWFINDER_CONFIG;
     const viewfinderVisible = viewfinderConfig.visible;
     const viewfinderRatio = viewfinderConfig.ratio;
-    const normalizedViewfinderRect = stageFrame && viewfinderConfig.rectNorm
-      ? viewfinderRectFromNorm(viewfinderConfig.rectNorm, stageFrame)
-      : null;
+    // 归一化换算每次都会生成新对象；memo 住才能让依赖 viewfinderRect 的效果（视频封面预览）稳定。
+    const normalizedViewfinderRect = React.useMemo(
+      () => (stageFrame && viewfinderConfig.rectNorm
+        ? viewfinderRectFromNorm(viewfinderConfig.rectNorm, stageFrame)
+        : null),
+      [stageFrame, viewfinderConfig.rectNorm],
+    );
     const viewfinderRect = normalizedViewfinderRect || viewfinderConfig.rect;
 
     const updateViewfinderConfig = (updater) => {
